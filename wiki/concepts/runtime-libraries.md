@@ -113,6 +113,9 @@ semantic, ABI, and compiled-Rust call checks. See the
 Wrapping multiplication uses `__gbc_mul8`, `__gbc_mul16` and `__gbc_mul32` with
 the public byte ABI. Signed and unsigned inputs share the same low-bit result.
 Cranelift selects the native entry; no compiler-builtins override is needed.
+The i8 `umulhi` and `smulhi` operations call dedicated `__gbc_umul8hi` and
+`__gbc_smul8hi` entries. Full u8-by-u8 products use an i16 multiply after
+zero-extending both operands; the i16 result contains the complete product.
 
 | Width | Size ROM bytes | Speed ROM bytes | Size / speed cycles, max × max |
 | ----- | -------------- | --------------- | ------------------------------ |

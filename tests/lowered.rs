@@ -36,6 +36,8 @@ fn lower_program(path: &str) -> Result<harness::Program> {
         .replace("__gbc_f64", "")
         .replace("__gbc_f128", "")
         .contains("__gbc_f");
+    let needs_mulhi8 = assembly.contains("__gbc_umul8hi") || assembly.contains("__gbc_smul8hi");
+    let needs_smulhi8 = assembly.contains("__gbc_smul8hi");
     let mut sources = vec![
         ("lowered.s", assembly),
         (
@@ -48,6 +50,12 @@ fn lower_program(path: &str) -> Result<harness::Program> {
             "SECTION \"done\", ROM0\nEXPORT done\ndone::\n  nop\n".into(),
         ),
     ];
+    if needs_mulhi8 {
+        sources.push(("mulhi8.asm", harness::runtime("umul8hi_opt")?));
+        if needs_smulhi8 {
+            sources.push(("smulhi8.asm", harness::runtime("smul8hi")?));
+        }
+    }
     if needs_float32 {
         sources.push((
             "softfloat32.asm",
