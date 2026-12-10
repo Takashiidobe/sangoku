@@ -1,16 +1,15 @@
 SECTION "8-bit shifts", ROM0
 
-; 8-bit shift or rotate by a variable count. Arguments: B value, C count,
-; A op (0 shl, 1 ushr, 2 sshr, 3 rotl, 4 rotr). Result in A; the count is
+; 8-bit shift or rotate by a variable count. Arguments: A value, B count,
+; C op (0 shl, 1 ushr, 2 sshr, 3 rotl, 4 rotr). Result in A; the count is
 ; taken modulo 8 as CLIF specifies. Every register is clobbered.
 EXPORT __gbc_shift8
 __gbc_shift8::
-    ld d, a
-    ld a, c
+    ld e, a
+    ld a, b
     and 7
+    ld b, c
     ld c, a
-    ld e, b
-    ld b, d
 .loop
     ld a, c
     or a

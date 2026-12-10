@@ -1,6 +1,7 @@
 SECTION "8-bit clz", ROM0
 
 __gbc_clz8::
+    ld b, a
     xor a
 .loop
     sla b

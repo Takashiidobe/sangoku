@@ -696,6 +696,47 @@ impl<'a, 'tcx> MirLowerer<'a, 'tcx> {
         }
     }
 
+    fn store_count_u32(
+        &mut self,
+        place: &Place<'tcx>,
+        count: VReg,
+        kind: IntKind,
+        insts: &mut Vec<Inst>,
+        span: Span,
+    ) -> Result<()> {
+        let (addr, offset) = self.lower_place_addr(place, insts, span)?;
+        let low = if kind.bits <= 8 {
+            let wide = self.fresh_vreg();
+            insts.push(Inst {
+                dst: Some(wide),
+                kind: IntKind::U16,
+                op: Op::ZExt(count),
+            });
+            wide
+        } else {
+            count
+        };
+        let zero = self.fresh_vreg();
+        insts.push(Inst {
+            dst: Some(zero),
+            kind: IntKind::U16,
+            op: Op::Const(0),
+        });
+        for (offset, val) in [(offset, low), (offset + 2, zero)] {
+            insts.push(Inst {
+                dst: None,
+                kind: IntKind::U16,
+                op: Op::Store {
+                    addr,
+                    offset,
+                    val,
+                    bits: 16,
+                },
+            });
+        }
+        Ok(())
+    }
+
     fn alloc_local_stack(&mut self, local: Local, span: Span) -> Result<u16> {
         if let Some(&off) = self.local_stack_slots.get(&local) {
             return Ok(off);
@@ -2749,7 +2790,7 @@ pub fn lower_mir<'tcx>(
                             });
                             prod
                         };
-                        let sym_idx = lowerer.intern_sym("__sm83_memcpy".to_string());
+                        let sym_idx = lowerer.intern_sym("memcpy".to_string());
                         insts.push(Inst {
                             dst: None,
                             kind: IntKind::U16,
@@ -3209,19 +3250,25 @@ pub fn lower_mir<'tcx>(
                                 handled_intrinsic = true;
                             }
                         }
-                        "cttz" | "cttz_nonzero" if args.len() == 1 => {
+                        "cttz" | "cttz_nonzero" | "ctlz" | "ctlz_nonzero" | "ctpop"
+                        | "bitreverse"
+                            if args.len() == 1 =>
+                        {
                             let arg_ty = lowerer.mono(args[0].node.ty(body, tcx));
                             if let Some(kind) = try_int_kind_of(tcx, arg_ty) {
                                 let (val, _) =
                                     lowerer.lower_operand(&args[0].node, &mut insts, span)?;
-                                let sym_idx = lowerer.intern_sym(if kind.bits <= 8 {
-                                    "__sm83_ctz8".to_string()
-                                } else {
-                                    "__sm83_ctz16".to_string()
-                                });
-                                let dst = lowerer.target_vreg_for_local(destination.local, kind);
+                                let op = match iname.as_str() {
+                                    "cttz" | "cttz_nonzero" => "ctz",
+                                    "ctlz" | "ctlz_nonzero" => "clz",
+                                    "ctpop" => "popcnt",
+                                    _ => "bitrev",
+                                };
+                                let sym_idx =
+                                    lowerer.intern_sym(format!("__gbc_{op}{}", kind.bits));
+                                let result = lowerer.fresh_vreg();
                                 insts.push(Inst {
-                                    dst: Some(dst),
+                                    dst: Some(result),
                                     kind,
                                     op: Op::Call {
                                         sym_idx,
@@ -3229,12 +3276,30 @@ pub fn lower_mir<'tcx>(
                                         has_ret: true,
                                     },
                                 });
-                                lowerer.finish_store_local(
-                                    destination.local,
-                                    dst,
-                                    kind,
-                                    &mut insts,
-                                );
+                                let dest_ty = lowerer.mono(destination.ty(body, tcx).ty);
+                                if let Some(dest_kind) = try_int_kind_of(tcx, dest_ty) {
+                                    let dst =
+                                        lowerer.target_vreg_for_local(destination.local, dest_kind);
+                                    insts.push(Inst {
+                                        dst: Some(dst),
+                                        kind: dest_kind,
+                                        op: Op::Copy(result),
+                                    });
+                                    lowerer.finish_store_local(
+                                        destination.local,
+                                        dst,
+                                        dest_kind,
+                                        &mut insts,
+                                    );
+                                } else {
+                                    lowerer.store_count_u32(
+                                        destination,
+                                        result,
+                                        kind,
+                                        &mut insts,
+                                        span,
+                                    )?;
+                                }
                                 handled_intrinsic = true;
                             }
                         }
@@ -3285,7 +3350,13 @@ pub fn lower_mir<'tcx>(
                             } else {
                                 count
                             };
-                            let sym_idx = lowerer.intern_sym("__sm83_memset".to_string());
+                            let sym_idx = lowerer.intern_sym("__gbc_memset".to_string());
+                            let fill = lowerer.fresh_vreg();
+                            insts.push(Inst {
+                                dst: Some(fill),
+                                kind: IntKind::U16,
+                                op: Op::ZExt(val),
+                            });
                             insts.push(Inst {
                                 dst: None,
                                 kind: IntKind::U16,
@@ -3293,8 +3364,8 @@ pub fn lower_mir<'tcx>(
                                     sym_idx,
                                     args: vec![
                                         (dst, IntKind::U16),
+                                        (fill, IntKind::U16),
                                         (byte_count, IntKind::U16),
-                                        (val, IntKind::U8),
                                     ],
                                     has_ret: false,
                                 },
@@ -3548,7 +3619,7 @@ pub fn lower_mir<'tcx>(
                                 });
                                 prod
                             };
-                            let sym_idx = lowerer.intern_sym("__sm83_memmove".to_string());
+                            let sym_idx = lowerer.intern_sym("memmove".to_string());
                             insts.push(Inst {
                                 dst: None,
                                 kind: IntKind::U16,

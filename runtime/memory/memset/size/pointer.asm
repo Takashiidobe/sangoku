@@ -2,11 +2,8 @@ SECTION "memset", ROM0
 
 __gbc_memset::
     push bc
-    ld d, a
-    ld a, b
-    ld b, c
-    ld c, a
-    ld hl, sp + 7
+    ld d, e
+    ld hl, sp + 4
     ld a, [hli]
     ld h, [hl]
     ld l, a
@@ -21,6 +18,4 @@ __gbc_memset::
     jr .loop
 .done:
     pop bc
-    ld a, b
-    ld b, c
     ret

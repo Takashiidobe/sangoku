@@ -3,8 +3,8 @@ SECTION "64-bit variable shifts (speed)", ROM0
 ; Same contract as the size variant. Moves whole bytes first, then at most
 ; seven single-bit steps.
 __gbc_shift64::
-    ld d, c
-    ld e, b
+    ld d, b
+    ld e, c
     ld hl, 8
     add hl, de
     ld a, [hli]

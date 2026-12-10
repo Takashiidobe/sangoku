@@ -454,11 +454,6 @@ fn emit_sm83_helpers(out: &mut String, funcs: &[AllocatedFn], cmp_id: &mut usize
     let mut need_usat_sub8 = false;
     let mut need_usat_sub16 = false;
     let mut need_abort = false;
-    let mut need_memcpy = false;
-    let mut need_memmove = false;
-    let mut need_memset = false;
-    let mut need_ctz8 = false;
-    let mut need_ctz16 = false;
     let mut wide_helpers: Vec<String> = Vec::new();
     for f in funcs {
         for op in &f.ops {
@@ -467,14 +462,6 @@ fn emit_sm83_helpers(out: &mut String, funcs: &[AllocatedFn], cmp_id: &mut usize
                     "__sm83_usat_sub8" => need_usat_sub8 = true,
                     "__sm83_usat_sub16" => need_usat_sub16 = true,
                     "__sm83_abort" => need_abort = true,
-                    "__sm83_memcpy" => need_memcpy = true,
-                    "__sm83_memmove" => {
-                        need_memmove = true;
-                        need_memcpy = true;
-                    }
-                    "__sm83_memset" => need_memset = true,
-                    "__sm83_ctz8" => need_ctz8 = true,
-                    "__sm83_ctz16" => need_ctz16 = true,
                     other if parse_wide_helper(other).is_some() => {
                         if !wide_helpers.iter().any(|s| s == other) {
                             wide_helpers.push(other.to_string());
@@ -520,92 +507,6 @@ __sm83_abort::
     rst $10"#
         );
     }
-    if need_memcpy {
-        let _ = writeln!(
-            out,
-            r#"SECTION "__sm83_memcpy", ROM0
-__sm83_memcpy::
-    ld hl, sp+2
-    ld a, [hl+]
-    ld h, [hl]
-    ld l, a
-.loop:
-    ld a, h
-    or a, l
-    ret z
-    ld a, [de]
-    ld [bc], a
-    inc de
-    inc bc
-    dec hl
-    jr .loop"#
-        );
-    }
-    if need_memmove {
-        let _ = writeln!(
-            out,
-            r#"SECTION "__sm83_memmove", ROM0
-__sm83_memmove::
-    ld a, b
-    cp a, d
-    jp c, __sm83_memcpy
-    jr nz, .backward
-    ld a, c
-    cp a, e
-    jp c, __sm83_memcpy
-    ret z
-.backward:
-    ld hl, sp+2
-    ld a, [hl+]
-    ld h, [hl]
-    ld l, a
-    push hl
-    add hl, bc
-    ld b, h
-    ld c, l
-    pop hl
-    push hl
-    add hl, de
-    ld d, h
-    ld e, l
-    pop hl
-.bloop:
-    ld a, h
-    or a, l
-    ret z
-    dec bc
-    dec de
-    ld a, [de]
-    ld [bc], a
-    dec hl
-    jr .bloop"#
-        );
-    }
-    if need_memset {
-        // Input: BC = dst, DE = count, [sp+2] = val (u8).
-        let _ = writeln!(
-            out,
-            r#"SECTION "__sm83_memset", ROM0
-__sm83_memset::
-    ld hl, sp+2
-    ld h, [hl]
-.loop:
-    ld a, d
-    or a, e
-    ret z
-    ld a, h
-    ld [bc], a
-    inc bc
-    dec de
-    jr .loop"#
-        );
-    }
-    if need_ctz8 {
-        emit_fn(out, &build_ctz_helper(8), cmp_id);
-    }
-    if need_ctz16 {
-        emit_fn(out, &build_ctz_helper(16), cmp_id);
-    }
     for sym in &wide_helpers {
         if let Some((op, bytes, signed)) = parse_wide_helper(sym) {
             let helper = build_wide_helper(sym, op, bytes, signed);
@@ -635,52 +536,6 @@ fn parse_wide_helper(sym: &str) -> Option<(&str, usize, bool)> {
         "add" | "sub" | "and" | "or" | "xor" | "add_ovf" | "sub_ovf" | "shl" | "shr" | "neg"
         | "not" | "eq" | "ne" | "lt" | "le" | "gt" | "ge" | "cmp" => Some((op, tag.0, tag.1)),
         _ => None,
-    }
-}
-
-fn build_ctz_helper(bits: u8) -> AllocatedFn {
-    let mut ops = Vec::new();
-    if bits <= 8 {
-        ops.push(Sm83Op::OrR8(Reg8::A));
-        ops.push(Sm83Op::JrCond(JrCond::Nz, ".nonzero".to_string()));
-        ops.push(Sm83Op::LdR8Imm(Reg8::A, 8));
-        ops.push(Sm83Op::Ret);
-        ops.push(Sm83Op::Label(".nonzero".to_string()));
-        ops.push(Sm83Op::LdR8Imm(Reg8::B, 0));
-        ops.push(Sm83Op::Label(".loop".to_string()));
-        ops.push(Sm83Op::SrlR8(Reg8::A));
-        ops.push(Sm83Op::JrCond(JrCond::C, ".done".to_string()));
-        ops.push(Sm83Op::IncR8(Reg8::B));
-        ops.push(Sm83Op::Jr(".loop".to_string()));
-        ops.push(Sm83Op::Label(".done".to_string()));
-        ops.push(Sm83Op::LdR8R8(Reg8::A, Reg8::B));
-        ops.push(Sm83Op::Ret);
-        AllocatedFn {
-            symbol: "__sm83_ctz8".to_string(),
-            ops,
-        }
-    } else {
-        ops.push(Sm83Op::LdR8R8(Reg8::A, Reg8::B));
-        ops.push(Sm83Op::OrR8(Reg8::C));
-        ops.push(Sm83Op::JrCond(JrCond::Nz, ".nonzero".to_string()));
-        ops.push(Sm83Op::LdR16Imm(Reg16::BC, 16));
-        ops.push(Sm83Op::Ret);
-        ops.push(Sm83Op::Label(".nonzero".to_string()));
-        ops.push(Sm83Op::LdR8Imm(Reg8::D, 0));
-        ops.push(Sm83Op::Label(".loop".to_string()));
-        ops.push(Sm83Op::SrlR8(Reg8::B));
-        ops.push(Sm83Op::RrR8(Reg8::C));
-        ops.push(Sm83Op::JrCond(JrCond::C, ".done".to_string()));
-        ops.push(Sm83Op::IncR8(Reg8::D));
-        ops.push(Sm83Op::Jr(".loop".to_string()));
-        ops.push(Sm83Op::Label(".done".to_string()));
-        ops.push(Sm83Op::LdR8R8(Reg8::C, Reg8::D));
-        ops.push(Sm83Op::LdR8Imm(Reg8::B, 0));
-        ops.push(Sm83Op::Ret);
-        AllocatedFn {
-            symbol: "__sm83_ctz16".to_string(),
-            ops,
-        }
     }
 }
 

@@ -2,16 +2,15 @@ SECTION "memset", ROM0
 
 __gbc_memset::
     push bc
-    ld d, a
-    ld hl, sp + 7
+    ld hl, sp + 4
     ld a, [hli]
     ld h, [hl]
     ld l, a
     push hl
-    ld h, c
-    ld l, b
+    ld h, b
+    ld l, c
     pop bc
-    ld a, d
+    ld a, e
     srl b
     rr c
     jr nc, .skip_one
@@ -36,6 +35,4 @@ __gbc_memset::
     jr nz, .fill_four
 .done:
     pop bc
-    ld a, b
-    ld b, c
     ret

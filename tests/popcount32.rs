@@ -36,27 +36,28 @@ fn popcount_variants_preserve_abi_and_share_only_the_speed_core() -> Result<()> 
             for value in values(width) {
                 let mut e = program.emulator(&format!("__gbc_popcnt{width}"))?;
                 let input = value.to_le_bytes();
-                [e.b, e.c, e.a] = [input[0], input[1], input[2]];
-                e.d = 0xa5;
-                e.e = 0x5a;
+                [e.a, e.b, e.c, e.d, e.e] = [0x3c, 0x11, 0x22, 0xa5, 0x5a];
+                match width {
+                    8 => e.a = input[0],
+                    16 => [e.c, e.b] = [input[0], input[1]],
+                    _ => [e.c, e.b, e.e, e.d] = input,
+                }
                 e.set_hl(0x1234);
                 e.set_sp(0xde00);
                 e.write16(0xde00, program.symbols["done"]);
-                e.memory[0xde02..0xde06].copy_from_slice(&[input[3], 0xaa, 0xbb, 0xcc]);
+                e.memory[0xde02..0xde06].copy_from_slice(&[0x56, 0xaa, 0xbb, 0xcc]);
                 e.reset_metrics();
                 e.run_until(program.symbols["done"], 4096)?;
                 let actual = match width {
                     8 => u32::from(e.a),
-                    16 => u32::from(u16::from_le_bytes([e.a, e.b])),
-                    _ => u32::from_le_bytes([e.a, e.b, e.c, e.d]),
+                    16 => u32::from(u16::from_le_bytes([e.c, e.b])),
+                    _ => u32::from_le_bytes([e.c, e.b, e.e, e.d]),
                 };
                 ensure!(
                     actual == value.count_ones(),
                     "{width}/{variant}({value:#x}) = {actual}"
                 );
-                ensure!(
-                    e.sp() == 0xde02 && e.memory[0xde02..0xde06] == [input[3], 0xaa, 0xbb, 0xcc]
-                );
+                ensure!(e.sp() == 0xde02 && e.memory[0xde02..0xde06] == [0x56, 0xaa, 0xbb, 0xcc]);
                 ensure!(
                     e.written_addresses
                         .iter()
@@ -107,14 +108,14 @@ fn clz32_candidate_matches_host_and_preserves_argument() -> Result<()> {
     for value in values(32) {
         let mut e = program.emulator("__gbc_clz32")?;
         let input = value.to_le_bytes();
-        [e.b, e.c, e.a] = [input[0], input[1], input[2]];
+        [e.c, e.b, e.e, e.d] = input;
         e.set_sp(0xde00);
         e.write16(0xde00, program.symbols["done"]);
-        e.write8(0xde02, input[3]);
+        e.write8(0xde02, 0x56);
         e.reset_metrics();
         e.run_until(program.symbols["done"], 4096)?;
-        ensure!(u32::from_le_bytes([e.a, e.b, e.c, e.d]) == value.leading_zeros());
-        ensure!(e.sp() == 0xde02 && e.memory[0xde02] == input[3]);
+        ensure!(u32::from_le_bytes([e.c, e.b, e.e, e.d]) == value.leading_zeros());
+        ensure!(e.sp() == 0xde02 && e.memory[0xde02] == 0x56);
         ensure!(e.written_addresses.is_empty());
     }
     Ok(())
@@ -272,9 +273,9 @@ fn rust_popcounts_compile_without_core_and_preserve_live_inputs() -> Result<()> 
                     [e.b, e.c, e.a] = [input[0], input[1], input[2]];
                     e.set_sp(0xde00);
                     e.write16(0xde00, program.symbols["done"]);
-                    e.write8(0xde02, input[3]);
+                    e.write8(0xde02, 0x56);
                     e.run_until(program.symbols["done"], 4096)?;
-                    ensure!(e.sp() == 0xde02 && e.memory[0xde02] == input[3]);
+                    ensure!(e.sp() == 0xde02 && e.memory[0xde02] == 0x56);
                     let mut actual = u32::from_le_bytes([e.a, e.b, e.c, e.d]);
                     let expected = match suffix {
                         "_clz" => value.leading_zeros() - (32 - width),

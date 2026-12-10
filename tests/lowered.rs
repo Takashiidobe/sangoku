@@ -3387,15 +3387,13 @@ fn memset_runtime_obeys_split_abi_and_bounds() -> Result<()> {
     for len in [0u16, 1, 17, 257] {
         let mut e = program.emulator("__gbc_memset")?;
         e.memory[0xc100..0xc220].fill(0xa5);
-        e.b = 1;
-        e.c = 0xc1;
-        e.a = 0x37;
-        e.memory[0xd000..0xd003].copy_from_slice(&[0x12, 0x34, 0x56]);
-        e.write16(0xd003, len);
+        [e.c, e.b] = 0xc101u16.to_le_bytes();
+        [e.e, e.d] = [0x37, 0];
+        e.write16(0xd000, len);
         e.set_sp(0xcffe);
         e.write16(0xcffe, program.symbols["done"]);
         e.run_until(program.symbols["done"], 10000)?;
-        ensure!((e.a, e.b) == (1, 0xc1));
+        ensure!((e.c, e.b) == (1, 0xc1));
         ensure!(e.memory[0xc100] == 0xa5);
         ensure!(
             e.memory[0xc101..0xc101 + usize::from(len)]

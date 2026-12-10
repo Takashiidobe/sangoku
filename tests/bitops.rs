@@ -33,17 +33,16 @@ fn run(
 ) -> Result<(u32, u64, i32)> {
     let mut e = program.emulator(entry)?;
     let input = value.to_le_bytes();
-    [e.b, e.c, e.a] = [
-        input[0],
-        if width > 8 { input[1] } else { 0xaa },
-        if width == 32 { input[2] } else { 0xa5 },
-    ];
-    e.d = 0x55;
-    e.e = 0xaa;
+    [e.a, e.b, e.c, e.d, e.e] = [0xa5, 0x11, 0x22, 0x55, 0xaa];
+    match width {
+        8 => e.a = input[0],
+        16 => [e.c, e.b] = [input[0], input[1]],
+        _ => [e.c, e.b, e.e, e.d] = input,
+    }
     e.set_hl(0xbeef);
     e.set_sp(0xde00);
     e.write16(0xde00, program.symbols["done"]);
-    let arguments = [input[3], 0x12, 0x34];
+    let arguments = [0x56, 0x12, 0x34];
     e.memory[0xde02..0xde05].copy_from_slice(&arguments);
     e.reset_metrics();
     e.run_until(program.symbols["done"], 4096)?;
@@ -58,7 +57,11 @@ fn run(
         "{entry}: non-stack write"
     );
     Ok((
-        u32::from_le_bytes([e.a, e.b, e.c, e.d]) & (u32::MAX >> (32 - result_width)),
+        match result_width {
+            8 => u32::from(e.a),
+            16 => u32::from(u16::from_le_bytes([e.c, e.b])),
+            _ => u32::from_le_bytes([e.c, e.b, e.e, e.d]),
+        },
         e.cycles,
         e.peak_stack_bytes,
     ))

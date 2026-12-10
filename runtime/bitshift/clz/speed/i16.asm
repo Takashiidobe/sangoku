@@ -1,20 +1,20 @@
 SECTION "16-bit clz", ROM0
 
 __gbc_clz16::
-    ld a, c
-    or a
-    jr z, .next0
-    ld b, 0
-    jp __gbc_clz_byte
-.next0
     ld a, b
     or a
-    jr z, .next1
-    call __gbc_clz_byte
-    add 8
-    jr .done
-.next1
+    ld h, 0
+    jr nz, .found
+    ld a, c
+    or a
+    ld h, 8
+    jr nz, .found
     ld a, 16
+    jr .done
+.found
+    call __gbc_clz_byte
+    add h
 .done
+    ld c, a
     ld b, 0
     ret

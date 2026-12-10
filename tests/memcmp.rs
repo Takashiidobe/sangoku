@@ -21,15 +21,13 @@ fn run(
     let rhs = 0xc800 + offset;
     e.memory[lhs..lhs + left.len()].copy_from_slice(left);
     e.memory[rhs..rhs + right.len()].copy_from_slice(right);
-    [e.b, e.c] = (lhs as u16).to_le_bytes();
-    e.a = rhs as u8;
-    e.d = 0x55;
-    e.e = 0xaa;
+    [e.c, e.b] = (lhs as u16).to_le_bytes();
+    [e.e, e.d] = (rhs as u16).to_le_bytes();
     e.set_hl(0xbeef);
     e.set_sp(0xde00);
     e.write16(0xde00, program.symbols["done"]);
     let len = (left.len() as u16).to_le_bytes();
-    let arguments = [(rhs >> 8) as u8, len[0], len[1], 0xaa, 0x55];
+    let arguments = [len[0], len[1], 0x33, 0xaa, 0x55];
     e.memory[0xde02..0xde07].copy_from_slice(&arguments);
     e.reset_metrics();
     e.run_until(program.symbols["done"], 50_000)?;
@@ -40,7 +38,7 @@ fn run(
             .all(|address| (0xdd00..0xde00).contains(address)),
         "comparison wrote outside its stack"
     );
-    Ok(i32::from_le_bytes([e.a, e.b, e.c, e.d]))
+    Ok(i32::from_le_bytes([e.c, e.b, e.e, e.d]))
 }
 
 fn cases(len: usize) -> Vec<(Vec<u8>, Vec<u8>)> {
@@ -93,15 +91,15 @@ fn memcmp_variants_preserve_unsigned_ordering_and_abi() -> Result<()> {
             }
         }
         let mut e = program.emulator("__rust_memcmp")?;
-        [e.b, e.c, e.a] = [0xff, 0xff, 0xfe];
+        [e.c, e.b, e.e, e.d] = [0xff, 0xff, 0xfe, 0xff];
         e.memory[0xffff] = 0;
         e.memory[0xfffe] = 255;
         e.set_sp(0xde00);
         e.write16(0xde00, program.symbols["done"]);
-        e.memory[0xde02..0xde05].copy_from_slice(&[0xff, 0, 0]);
+        e.memory[0xde02..0xde04].copy_from_slice(&[0, 0]);
         e.run_until(program.symbols["done"], 128)?;
         ensure!(
-            [e.a, e.b, e.c, e.d] == [0; 4],
+            [e.c, e.b, e.e, e.d] == [0; 4],
             "zero length compared invalid pointers"
         );
     }

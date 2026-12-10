@@ -1,6 +1,7 @@
 SECTION "8-bit population count", ROM0
 
 __gbc_popcnt8::
+    ld b, a
     ld c, 8
     xor a
 .loop:

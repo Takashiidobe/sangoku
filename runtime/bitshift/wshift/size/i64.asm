@@ -4,8 +4,8 @@ SECTION "64-bit variable shifts (size)", ROM0
 ; the op (0 shl, 1 ushr, 2 sshr, 3 rotl, 4 rotr) and byte 9 the count,
 ; taken modulo 64. Every register is clobbered.
 __gbc_shift64::
-    ld d, c
-    ld e, b
+    ld d, b
+    ld e, c
     ld hl, 8
     add hl, de
     ld a, [hli]

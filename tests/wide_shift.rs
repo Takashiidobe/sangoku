@@ -68,7 +68,7 @@ fn wide_shift_helpers_match_host_for_boundary_counts() -> Result<()> {
                             .copy_from_slice(&value.to_le_bytes()[..width]);
                         e.memory[usize::from(context) + width] = op as u8;
                         e.memory[usize::from(context) + width + 1] = count;
-                        [e.b, e.c] = context.to_le_bytes();
+                        [e.c, e.b] = context.to_le_bytes();
                         e.d = 0x55;
                         e.e = 0xaa;
                         e.set_sp(0xde00);
@@ -162,8 +162,8 @@ fn rust_wide_shifts_and_rotates_call_the_helpers_and_match_host() -> Result<()> 
                         let context = 0xc000u16;
                         e.memory[usize::from(context)..][..width]
                             .copy_from_slice(&value.to_le_bytes()[..width]);
-                        [e.b, e.c] = context.to_le_bytes();
-                        e.a = count;
+                        [e.c, e.b] = context.to_le_bytes();
+                        e.d = count;
                         e.set_sp(0xde00);
                         e.write16(0xde00, program.symbols["done"]);
                         e.memory[0xde02..0xde05].copy_from_slice(&[0, 0, 0]);

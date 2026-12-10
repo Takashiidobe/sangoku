@@ -46,18 +46,15 @@ fn check(
     let mut e = program.emulator(name)?;
     let initial = pattern();
     e.memory[REGION..REGION + REGION_LEN].copy_from_slice(&initial);
-    e.b = dst as u8;
-    e.c = (dst >> 8) as u8;
-    e.a = src as u8;
+    [e.c, e.b] = (dst as u16).to_le_bytes();
+    [e.e, e.d] = (src as u16).to_le_bytes();
     e.set_sp(STACK);
     e.write16(STACK, stop);
-    e.memory[usize::from(STACK) + 2] = (src >> 8) as u8;
-    e.memory[usize::from(STACK) + 3] = len as u8;
-    e.memory[usize::from(STACK) + 4] = (len >> 8) as u8;
-    let arguments = e.memory[usize::from(STACK) + 2..usize::from(STACK) + 5].to_vec();
+    e.write16(STACK + 2, len as u16);
+    let arguments = e.memory[usize::from(STACK) + 2..usize::from(STACK) + 4].to_vec();
     e.run_until(stop, 5_000_000)?;
     ensure!(
-        e.memory[usize::from(STACK) + 2..usize::from(STACK) + 5] == arguments,
+        e.memory[usize::from(STACK) + 2..usize::from(STACK) + 4] == arguments,
         "{name}: stack arguments changed"
     );
 
@@ -67,7 +64,7 @@ fn check(
     let context = format!("{name}(dst={dst:#x}, src={src:#x}, len={len})");
     ensure!(e.sp() == STACK + 2, "{context}: stack pointer not restored");
     ensure!(
-        usize::from(e.a) | usize::from(e.b) << 8 == dst,
+        usize::from(e.c) | usize::from(e.b) << 8 == dst,
         "{context}: did not return dst"
     );
     ensure!(
@@ -148,22 +145,20 @@ fn check_fill(program: &harness::Program, dst: usize, value: u8, len: usize) -> 
     let mut expected = pattern();
     e.memory[REGION..REGION + REGION_LEN].copy_from_slice(&expected);
     expected[dst - REGION..dst - REGION + len].fill(value);
-    e.b = dst as u8;
-    e.c = (dst >> 8) as u8;
-    e.a = value;
+    [e.c, e.b] = (dst as u16).to_le_bytes();
+    [e.e, e.d] = [value, 0x34];
     e.set_sp(STACK);
     e.write16(STACK, stop);
-    e.memory[usize::from(STACK) + 2..usize::from(STACK) + 5].copy_from_slice(&[0x12, 0x34, 0x56]);
-    e.write16(STACK + 5, len as u16);
-    let arguments = e.memory[usize::from(STACK) + 2..usize::from(STACK) + 7].to_vec();
+    e.write16(STACK + 2, len as u16);
+    let arguments = e.memory[usize::from(STACK) + 2..usize::from(STACK) + 4].to_vec();
     e.run_until(stop, 5_000_000)?;
     ensure!(e.sp() == STACK + 2, "memset: stack pointer not restored");
     ensure!(
-        usize::from(e.a) | usize::from(e.b) << 8 == dst,
+        usize::from(e.c) | usize::from(e.b) << 8 == dst,
         "memset: did not return dst"
     );
     ensure!(
-        e.memory[usize::from(STACK) + 2..usize::from(STACK) + 7] == arguments,
+        e.memory[usize::from(STACK) + 2..usize::from(STACK) + 4] == arguments,
         "memset: stack arguments changed"
     );
     ensure!(

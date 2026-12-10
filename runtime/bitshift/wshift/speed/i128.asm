@@ -3,8 +3,8 @@ SECTION "128-bit variable shifts (speed)", ROM0
 ; Same contract as the size variant. Moves whole bytes first, then at most
 ; seven single-bit steps.
 __gbc_shift128::
-    ld d, c
-    ld e, b
+    ld d, b
+    ld e, c
     ld hl, 16
     add hl, de
     ld a, [hli]

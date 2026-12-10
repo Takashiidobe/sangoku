@@ -1,6 +1,7 @@
 SECTION "8-bit ctz", ROM0
 
 __gbc_ctz8::
+    ld b, a
     xor a
 .loop
     srl b

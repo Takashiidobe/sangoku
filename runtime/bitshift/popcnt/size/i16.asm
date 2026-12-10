@@ -4,10 +4,11 @@ __gbc_popcnt16::
     ld d, 16
     xor a
 .loop:
-    srl c
-    rr b
+    srl b
+    rr c
     adc 0
     dec d
     jr nz, .loop
+    ld c, a
     ld b, 0
     ret

@@ -28,7 +28,10 @@ an empty width file does not add support.
 ## Follow the calling convention
 
 Public helpers use the backend ABI. The runtime is moving to hardware pair
-order, one family at a time. Integer multiply, divide and remainder use it:
+order, one family at a time. Integer multiply, divide and remainder, population
+count, leading and trailing zeros, bit reversal, shifts and the memory routines
+use it. `memset` takes `dst`, value, length. Wide shifts take their buffer
+pointer in `BC`.
 
 | Width | Arguments                          | Return              |
 | ----- | ---------------------------------- | ------------------- |
@@ -36,9 +39,10 @@ order, one family at a time. Integer multiply, divide and remainder use it:
 | i16   | `BC`, `DE`                         | `BC`                |
 | i32   | `BC` low, `DE` high; rhs at `SP+2` | `BC` low, `DE` high |
 
-Every other family still takes bytes low first in `B`, `C`, `A`, then the stack,
-and returns them in `A`, `B`, `C`, `D`. The backend must not call those until
-they are converted (`sangoku-otw.4`).
+Widening multiply, high-half and overflow multiply, 64/128-bit arithmetic,
+floating point and conversions still take bytes low first in `B`, `C`, `A`, then
+the stack, and returns them in `A`, `B`, `C`, `D`. The backend must not call
+those until they are converted (`sangoku-otw.4`).
 
 At helper entry the first stacked byte is at `SP+2`. The caller cleans up stack
 arguments. The stack alignment is two bytes.
