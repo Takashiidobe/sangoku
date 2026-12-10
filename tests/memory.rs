@@ -213,3 +213,44 @@ fn move_and_fill_variants_trade_rom_for_long_operation_cycles() -> Result<()> {
     }
     Ok(())
 }
+
+#[test]
+fn memset_runtime_obeys_split_abi_and_bounds() -> Result<()> {
+    let program = harness::assemble(
+        &[
+            (
+                "memset.asm",
+                harness::read("runtime/memory/memset/speed/pointer.asm")?,
+            ),
+            ("stop.asm", "SECTION \"done\", ROM0\ndone::\nnop\n".into()),
+        ],
+        None,
+    )?;
+    for len in [0u16, 1, 17, 257] {
+        let mut e = program.emulator("__gbc_memset")?;
+        e.memory[0xc100..0xc220].fill(0xa5);
+        [e.c, e.b] = 0xc101u16.to_le_bytes();
+        [e.e, e.d] = [0x37, 0];
+        e.write16(0xd000, len);
+        e.set_sp(0xcffe);
+        e.write16(0xcffe, program.symbols["done"]);
+        e.run_until(program.symbols["done"], 10000)?;
+        ensure!((e.c, e.b) == (1, 0xc1));
+        ensure!(e.memory[0xc100] == 0xa5);
+        ensure!(
+            e.memory[0xc101..0xc101 + usize::from(len)]
+                .iter()
+                .all(|&b| b == 0x37),
+            "len {len}: bytes {:?}, d={:x}",
+            &e.memory[0xc100..0xc108],
+            e.d
+        );
+        ensure!(
+            e.memory[0xc101 + usize::from(len)..0xc220]
+                .iter()
+                .all(|&b| b == 0xa5)
+        );
+        ensure!(e.sp() == 0xd000);
+    }
+    Ok(())
+}

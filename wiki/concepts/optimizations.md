@@ -55,7 +55,6 @@ SM83 stack-slot accesses now omit HL saves when physical-register liveness
 proves them unnecessary, including spills and reloads inserted by register
 allocation. Live HL values and any A scratch value remain preserved.
 
-`tests/fixtures/lower/stack-liveness.clif` covers the shorter assembly;
 `cargo run --example check-spills` checks native bytes against RGBDS and runs
 register-preservation and stack-pressure cases in the emulator.
 

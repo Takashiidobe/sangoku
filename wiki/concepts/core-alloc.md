@@ -17,9 +17,6 @@ representative generic drivers to CLIF and probe LR35902 lowering. Use
 and candidates for compact shared libcalls. Its broader matrix runs only in the
 extensive profile.
 
-The regression check is
-`cargo nextest run --profile extensive --no-fail-fast --test alloc_report`.
-
 The 2026-11-07 survey at opt-level 0 with immediate-abort panic reports:
 
 | Coverage                | Functions lowered | Failures |

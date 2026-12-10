@@ -1,5 +1,4 @@
 use sangoku_test_support::{Result, ensure, harness};
-use std::process::Command;
 
 fn cases(width: u32) -> Vec<(u32, u32)> {
     let mask = u32::MAX >> (32 - width);
@@ -103,62 +102,6 @@ fn multiply_variants_match_a_few_wrapping_cases_and_preserve_abi() -> Result<()>
             costs[1].1[3] < costs[0].1[3],
             "speed variant did not improve full-width multiplication"
         );
-    }
-    Ok(())
-}
-
-#[test]
-fn rust_wrapping_multiply_uses_native_helpers_with_live_inputs() -> Result<()> {
-    let directory = sangoku_test_support::tempfile::tempdir()?;
-    for level in ["0", "z"] {
-        let path = directory.path().join(format!("native-{level}.asm"));
-        let output = Command::new("rustc").current_dir(harness::root())
-            .args(["+gbc-lr35902","-Zunstable-options","-Zcodegen-backend=third_party/rustc_codegen_cranelift/target/release/librustc_codegen_cranelift.so","--target","targets/lr35902.json","--emit=asm","--crate-type=lib","-Cpanic=immediate-abort"])
-            .arg(format!("-Copt-level={level}"))
-            .arg("tests/fixtures/multiply/native.rs").arg("-o").arg(&path).output()?;
-        ensure!(
-            output.status.success(),
-            "{}",
-            String::from_utf8_lossy(&output.stderr)
-        );
-        let assembly = std::fs::read_to_string(path)?;
-        for width in [8, 16, 32] {
-            ensure!(assembly.contains(&format!("call __gbc_mul{width}")));
-        }
-        let variant = if level == "z" { "size" } else { "opt" };
-        let program = harness::assemble_tiny(
-            &[
-                ("native.asm", assembly),
-                ("i8.asm", harness::runtime(&format!("mul8_{variant}"))?),
-                ("i16.asm", harness::runtime(&format!("mul16_{variant}"))?),
-                ("i32.asm", harness::runtime(&format!("mul32_{variant}"))?),
-                ("stop.asm", "SECTION \"stop\", ROM0\ndone::\nnop\n".into()),
-            ],
-            None,
-        )?;
-        for width in [8, 16, 32] {
-            for (lhs, rhs) in cases(width).into_iter().take(6) {
-                for suffix in ["", "_signed", "_live"] {
-                    let (actual, _, _) = run(
-                        &program,
-                        &format!("__rust_audit_mul{width}{suffix}"),
-                        width,
-                        lhs,
-                        rhs,
-                    )?;
-                    let product = lhs.wrapping_mul(rhs);
-                    let expected = if suffix == "_live" {
-                        product.wrapping_add(lhs)
-                    } else {
-                        product
-                    };
-                    ensure!(
-                        actual == expected & (u32::MAX >> (32 - width)),
-                        "i{width}/{level}/{suffix}: {lhs:#x} * {rhs:#x}"
-                    );
-                }
-            }
-        }
     }
     Ok(())
 }

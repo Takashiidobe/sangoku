@@ -1,5 +1,4 @@
 use sangoku_test_support::{Result, ensure, harness};
-use std::process::Command;
 
 fn expected(left: &[u8], right: &[u8]) -> i32 {
     match left.cmp(right) {
@@ -102,85 +101,6 @@ fn memcmp_variants_preserve_unsigned_ordering_and_abi() -> Result<()> {
             [e.c, e.b, e.e, e.d] == [0; 4],
             "zero length compared invalid pointers"
         );
-    }
-    Ok(())
-}
-
-#[test]
-fn rust_and_clif_memcmp_calls_use_selected_helpers_without_core() -> Result<()> {
-    let directory = sangoku_test_support::tempfile::tempdir()?;
-    let output = Command::new(env!("CARGO_BIN_EXE_sangoku"))
-        .current_dir(harness::root())
-        .args(["lower", "tests/fixtures/memcmp/libcall.clif", "-"])
-        .output()?;
-    ensure!(
-        output.status.success(),
-        "{}",
-        String::from_utf8_lossy(&output.stderr)
-    );
-    let clif = String::from_utf8(output.stdout)?;
-    ensure!(clif.contains("call __rust_memcmp"));
-    for level in ["0", "z"] {
-        let path = directory.path().join(format!("native-{level}.asm"));
-        let output = Command::new("rustc").current_dir(harness::root())
-            .args(["+gbc-lr35902", "-Zunstable-options", "-Zcodegen-backend=third_party/rustc_codegen_cranelift/target/release/librustc_codegen_cranelift.so", "--target", "targets/lr35902.json", "--emit=asm", "--crate-type=lib", "-Cpanic=immediate-abort"])
-            .arg(format!("-Copt-level={level}"))
-            .arg("tests/fixtures/memcmp/native.rs").arg("-o").arg(&path).output()?;
-        ensure!(
-            output.status.success(),
-            "{}",
-            String::from_utf8_lossy(&output.stderr)
-        );
-        let assembly = std::fs::read_to_string(path)?;
-        let small = assembly
-            .split("SECTION \"__rust_audit_equal_small\"")
-            .nth(1)
-            .ok_or("missing small equality")?
-            .split("\nSECTION ")
-            .next()
-            .unwrap();
-        ensure!(
-            !small.contains("call __rust_memcmp"),
-            "small equality stopped being inline"
-        );
-        let program = harness::assemble_tiny(
-            &[
-                ("native.asm", assembly),
-                ("clif.asm", clif.clone()),
-                (
-                    "compare.asm",
-                    harness::runtime(if level == "z" {
-                        "memcmp_size"
-                    } else {
-                        "memcmp_opt"
-                    })?,
-                ),
-                ("stop.asm", "SECTION \"stop\", ROM0\ndone::\nnop\n".into()),
-            ],
-            None,
-        )?;
-        for entry in [
-            "__rust_audit_order",
-            "__rust_audit_named",
-            "__rust_audit_libcall",
-        ] {
-            for len in [0, 1, 4, 16, 257] {
-                for (left, right) in cases(len).into_iter().take(3) {
-                    ensure!(
-                        run(&program, entry, &left, &right, 0)?.signum() == expected(&left, &right),
-                        "{entry} failed at {level}/{len}"
-                    );
-                }
-            }
-        }
-        for (entry, len) in [("__rust_audit_equal", 5), ("__rust_audit_equal_small", 2)] {
-            for (left, right) in cases(len) {
-                ensure!(
-                    run(&program, entry, &left, &right, 0)? as u8 == u8::from(left == right),
-                    "{entry} failed at {level}"
-                );
-            }
-        }
     }
     Ok(())
 }

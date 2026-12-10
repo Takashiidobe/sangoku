@@ -73,7 +73,6 @@ coverage. Shared helpers can amortize their ROM cost across many calls. Decimal
 formatting pulls in substantially more machinery than loading or adding a wide
 value.
 
-Use the [lowering coverage matrix](../../tests/coverage/lower.md) to check
-compilation support. Use linked size, stack use and instruction measurements to
+Use linked size, stack use and instruction measurements to
 assess a specific program; successful lowering alone does not establish that it
 fits or runs fast enough on hardware.

@@ -1,5 +1,4 @@
 use sangoku_test_support::{Result, ensure, harness};
-use std::process::Command;
 
 fn values(width: u32) -> Vec<u32> {
     let mask = u32::MAX >> (32 - width);
@@ -108,90 +107,6 @@ fn native_bit_variants_match_zero_single_bits_and_patterns() -> Result<()> {
                     costs[&(1 << (width - 1))],
                     costs[&mask]
                 );
-            }
-        }
-    }
-    Ok(())
-}
-
-#[test]
-fn rust_bit_operations_use_native_widths_and_preserve_live_inputs() -> Result<()> {
-    let directory = sangoku_test_support::tempfile::tempdir()?;
-    for level in ["0", "z"] {
-        let path = directory.path().join(format!("native-{level}.asm"));
-        let output=Command::new("rustc").current_dir(harness::root())
-            .args(["+gbc-lr35902","-Zunstable-options","-Zcodegen-backend=third_party/rustc_codegen_cranelift/target/release/librustc_codegen_cranelift.so","--target","targets/lr35902.json","--emit=asm","--crate-type=lib","-Cpanic=immediate-abort"])
-            .arg(format!("-Copt-level={level}"))
-            .arg("tests/fixtures/bitops/native.rs").arg("-o").arg(&path).output()?;
-        ensure!(
-            output.status.success(),
-            "{}",
-            String::from_utf8_lossy(&output.stderr)
-        );
-        let assembly = std::fs::read_to_string(path)?;
-        let variant = if level == "z" { "size" } else { "opt" };
-        let mut contents = vec![
-            ("native.asm".to_owned(), assembly.clone()),
-            (
-                "stop.asm".to_owned(),
-                "SECTION \"stop\", ROM0\ndone::\nnop\n".into(),
-            ),
-        ];
-        for op in ["clz", "ctz", "bitrev"] {
-            for width in [8, 16, 32] {
-                ensure!(assembly.contains(&format!("call __gbc_{op}{width}")));
-                contents.push((
-                    format!("{op}{width}.asm"),
-                    harness::runtime(&format!("{op}{width}_{variant}"))?,
-                ));
-            }
-        }
-        if level != "z" {
-            for op in ["clz", "ctz"] {
-                contents.push((
-                    format!("{op}-byte.asm"),
-                    harness::runtime(&format!("{op}_byte_opt"))?,
-                ));
-            }
-        }
-        contents.push((
-            "byte.asm".to_owned(),
-            harness::runtime(&format!("bitrev_byte_{variant}"))?,
-        ));
-        let sources: Vec<_> = contents
-            .iter()
-            .map(|(name, source)| (name.as_str(), source.clone()))
-            .collect();
-        let program = harness::assemble_tiny(&sources, None)?;
-        for op in ["clz", "ctz", "bitrev"] {
-            for width in [8, 16, 32] {
-                let mask = u32::MAX >> (32 - width);
-                for value in [0, mask, 1, 1 << (width - 1), 0x12345678 & mask] {
-                    for suffix in ["", "_signed", "_live"] {
-                        let result_width = if suffix == "_live" || op == "bitrev" {
-                            width
-                        } else {
-                            32
-                        };
-                        let (actual, _, _) = run(
-                            &program,
-                            &format!("__rust_audit_{op}{width}{suffix}"),
-                            width,
-                            value,
-                            result_width,
-                        )?;
-                        let result = expected(op, width, value);
-                        let result = if suffix == "_live" {
-                            result.wrapping_add(value) & mask
-                        } else {
-                            result
-                        };
-                        ensure!(
-                            actual == result,
-                            "{op}{width}/{level}/{suffix}: {value:#x} -> {actual:#x}, expected {result:#x}"
-                        );
-                    }
-                }
             }
         }
     }

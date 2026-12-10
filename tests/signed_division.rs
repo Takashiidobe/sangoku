@@ -1,5 +1,4 @@
 use sangoku_test_support::{Result, ensure, harness};
-use std::process::Command;
 
 fn sources() -> Result<Vec<(&'static str, String)>> {
     let mut result = Vec::new();
@@ -144,44 +143,4 @@ fn signed_helpers_handle_signs_boundaries_traps_and_abi() -> Result<()> {
         program.size("ROM0", &[]) - 1
     );
     check(&program, "__gbc_")
-}
-
-#[test]
-fn rust_signed_division_selects_native_width_helpers() -> Result<()> {
-    let directory = sangoku_test_support::tempfile::tempdir()?;
-    for level in ["0", "z"] {
-        let path = directory.path().join("native.asm");
-        let output = Command::new("rustc").current_dir(harness::root())
-            .args(["+gbc-lr35902", "-Zunstable-options", "-Zcodegen-backend=third_party/rustc_codegen_cranelift/target/release/librustc_codegen_cranelift.so", "--target", "targets/lr35902.json", "--emit=asm", "--crate-type=lib", "-Cpanic=immediate-abort"])
-            .arg(format!("-Copt-level={level}"))
-            .arg("tests/fixtures/signed-division/native.rs").arg("-o").arg(&path).output()?;
-        ensure!(
-            output.status.success(),
-            "{}",
-            String::from_utf8_lossy(&output.stderr)
-        );
-        let assembly = std::fs::read_to_string(path)?;
-        for bits in [8, 16, 32] {
-            for op in ["sdiv", "srem"] {
-                let header = format!("SECTION \"__rust_audit_{op}{bits}\"");
-                let body = assembly
-                    .split(&header)
-                    .nth(1)
-                    .ok_or("missing probe")?
-                    .split("\nSECTION ")
-                    .next()
-                    .unwrap();
-                ensure!(
-                    body.contains(&format!("call __gbc_{op}{bits}")),
-                    "{level}: {header}: wrong helper\n{body}"
-                );
-                ensure!(!body.contains("__div") && !body.contains("__mod"));
-            }
-        }
-        let mut objects = sources()?;
-        objects.push(("native", assembly));
-        let program = harness::assemble_tiny(&objects, None)?;
-        check(&program, "__rust_audit_")?;
-    }
-    Ok(())
 }

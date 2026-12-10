@@ -60,21 +60,11 @@ before exposing a result. Signed zeros survive float-width conversions, while
 NaNs become quiet NaNs.
 
 Extending-load opcodes exclude i128 in their CLIF type sets. Use a narrow load
-followed by `sextend.i128` or `uextend.i128`; the coverage matrix marks the
-inexpressible opcode/type pairs as `n/e`.
+followed by `sextend.i128` or `uextend.i128`.
 
 Build `examples/f128.rs` with `cargo run -- build` for a Rust-to-ROM example.
-Run the bounded transport tests with:
-
-```sh
-cargo nextest run --no-fail-fast -E 'test(split_f128_preserves_bits) | test(rust_f128_memory_lowers_and_executes)'
-```
-
-The CLIF tests use separate operation ROMs to stay within ROM0 and cover both
-unoptimized and optimized lowering, including explicit big-endian memory access.
 
 ## Operation support
 
-The [coverage matrix](../../tests/coverage/lower.md) records which CLIF
-operations lower. Unsupported wide operations report an error. Successful
-lowering alone does not establish that all of Rust `core` can compile.
+Unsupported wide operations report an error. Successful lowering alone does not
+establish that all of Rust `core` can compile.

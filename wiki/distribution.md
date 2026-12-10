@@ -39,13 +39,3 @@ The cache defaults to `$XDG_CACHE_HOME/sangoku` or `~/.cache/sangoku`. Override
 it with `SANGOKU_CACHE_DIR`. Build artifacts stay in the caller's
 `build/artifacts/` directory. Normal compilation uses no Cargo, rustup, or
 repository checkout.
-
-Run the relocation smoke test with bubblewrap installed:
-
-```bash
-python3 tools/test_bundle.py build/dist/sangoku
-```
-
-The test hides the checkout, exposes only installed RGBDS tools on `PATH`, uses
-an isolated home/cache, and checks examples, optimization levels, MIR, CLIF,
-assembly lowering, and cache reuse.

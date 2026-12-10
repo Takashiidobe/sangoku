@@ -13,8 +13,7 @@ four byte registers for one limb. Split returns can use the ABI's implicit
 return area; `cg_clif` enables `enable_multi_ret_implicit_sret` for this
 purpose.
 
-Use the [coverage matrix](../../tests/coverage/lower.md) for supported
-operations. Unsupported wide operations report an error.
+Unsupported wide operations report an error.
 
 Signed and unsigned division/remainder, multiply-high and leading-sign-bit
 counts lower at both widths. Division by zero traps; signed division traps on

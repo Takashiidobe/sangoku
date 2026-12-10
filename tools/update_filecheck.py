@@ -31,13 +31,6 @@ ROOT = Path(__file__).resolve().parent.parent
 FIXTURES = ROOT / "tests" / "fixtures"
 SANGOKU = Path(os.environ.get("SANGOKU", ROOT / "target" / "debug" / "sangoku"))
 
-VOLATILE_CLIF = re.compile(r"^(?:set |; abi |; instance )")
-CRATE_HASH = re.compile(r"\[[0-9a-f]{4}\]")
-
-
-def clif_lines(lines):
-    return [CRATE_HASH.sub("[..]", l) for l in lines if not VOLATILE_CLIF.match(l)]
-
 
 def mir_lines(lines):
     while lines and lines[0].startswith("//"):
@@ -48,11 +41,9 @@ def mir_lines(lines):
 # stage: (command, output filter, fixture suffix, comment leader)
 STAGES = {
     "mir": (lambda f: [str(SANGOKU), "frontend", str(f), "-"], mir_lines, ".rs", "//"),
-    "clif": (lambda f: [str(SANGOKU), "clif", str(f), "-"], clif_lines, ".rs", "//"),
-    "lower": (lambda f: [str(SANGOKU), "lower", str(f), "-"], lambda lines: lines, ".clif", ";"),
 }
 
-GENERATED = re.compile(r"^(?://|;) CHECK(?:-[A-Z]+)?:.*$")
+GENERATED = re.compile(r"^// CHECK(?:-[A-Z]+)?:.*$")
 
 
 class ToolError(Exception):

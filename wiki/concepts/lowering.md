@@ -53,9 +53,6 @@ narrower operations before machine lowering. Checked arithmetic uses a full
 64-bit intermediate and compares its upper half with the required extension of
 the low half.
 
-Use the [coverage matrix](../../tests/coverage/lower.md) for current operation
-support rather than assuming every width supports the same opcodes.
-
 ## Floating-point helpers
 
 [runtime/float/all_f32.asm](../../runtime/float/all_f32.asm) implements correctly
@@ -100,15 +97,11 @@ bits and rounds once, to nearest with ties to even. Integer results truncate
 before range checking; the caller turns NaN or overflow status into a trap for
 trapping opcodes. Saturating opcodes use the clamped result directly.
 
-Regenerate the checked-in RGBDS output and bounded integer-only reference cases:
+Regenerate the checked-in RGBDS output:
 
 ```sh
 python3 tools/generate_convert.py
-python3 tools/generate_conversion_cases.py
 ```
-
-Run `cargo nextest run --no-fail-fast -E 'test(numeric_conversions)'` to check
-both CLIF lowering and representative Rust casts at none/speed optimization.
 
 ## Rust data and formatting
 
