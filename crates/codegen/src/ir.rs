@@ -1,9 +1,9 @@
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 
+use rustc_middle::mir::interpret::{AllocId, GlobalAlloc, Scalar};
 use rustc_middle::mir::{
-    AggregateKind, BasicBlock, BinOp, Body, CastKind, Const, ConstValue, Local,
-    NonDivergingIntrinsic, Operand, Place, ProjectionElem, Rvalue, StatementKind, TerminatorKind,
-    UnOp,
+    AggregateKind, BasicBlock, BinOp, Body, Const, ConstValue, Local, NonDivergingIntrinsic,
+    Operand, Place, ProjectionElem, Rvalue, StatementKind, TerminatorKind, UnOp,
 };
 use rustc_middle::ty::layout::LayoutCx;
 use rustc_middle::ty::{
@@ -11,6 +11,7 @@ use rustc_middle::ty::{
 };
 use rustc_span::Span;
 
+use crate::emit::StaticItem;
 use crate::error::{CodegenError, Result};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -70,6 +71,8 @@ pub enum Op {
     Copy(VReg),
     Neg(VReg),
     Not(VReg),
+    ZExt(VReg),
+    SExt(VReg),
     Add(VReg, VReg),
     Sub(VReg, VReg),
     And(VReg, VReg),
@@ -228,7 +231,7 @@ fn classify_type<'tcx>(tcx: TyCtxt<'tcx>, ty: Ty<'tcx>, span: Span) -> Result<Lo
         .layout_of(rustc_middle::ty::TypingEnv::fully_monomorphized().as_query_input(ty))
         .map_err(|_| CodegenError::UnsupportedType {
             span,
-            ty: ty.to_string(),
+            ty: rustc_middle::ty::print::with_no_trimmed_paths!(ty.to_string()),
         })?;
     if layout.is_zst() {
         Ok(LocalKind::Zst)
@@ -243,7 +246,7 @@ fn int_kind_of<'tcx>(tcx: TyCtxt<'tcx>, ty: Ty<'tcx>, span: Span) -> Result<Opti
         LocalKind::Scalar(k) => Ok(Some(k)),
         LocalKind::Stack(_) => Err(CodegenError::UnsupportedType {
             span,
-            ty: ty.to_string(),
+            ty: rustc_middle::ty::print::with_no_trimmed_paths!(ty.to_string()),
         }),
     }
 }
@@ -252,6 +255,9 @@ struct MirLowerer<'a, 'tcx> {
     tcx: TyCtxt<'tcx>,
     instance: Instance<'tcx>,
     body: &'a Body<'tcx>,
+    cgu_prefix: &'a str,
+    const_allocs: &'a mut BTreeMap<AllocId, StaticItem>,
+    sret: Option<(VReg, u16)>,
     next_vreg: u32,
     locals: HashMap<Local, (Option<VReg>, Option<IntKind>)>,
     local_stack_slots: HashMap<Local, u16>,
@@ -262,11 +268,20 @@ struct MirLowerer<'a, 'tcx> {
 }
 
 impl<'a, 'tcx> MirLowerer<'a, 'tcx> {
-    fn new(tcx: TyCtxt<'tcx>, instance: Instance<'tcx>, body: &'a Body<'tcx>) -> Self {
+    fn new(
+        tcx: TyCtxt<'tcx>,
+        instance: Instance<'tcx>,
+        body: &'a Body<'tcx>,
+        cgu_prefix: &'a str,
+        const_allocs: &'a mut BTreeMap<AllocId, StaticItem>,
+    ) -> Self {
         Self {
             tcx,
             instance,
             body,
+            cgu_prefix,
+            const_allocs,
+            sret: None,
             next_vreg: 0,
             locals: HashMap::new(),
             local_stack_slots: HashMap::new(),
@@ -291,6 +306,129 @@ impl<'a, 'tcx> MirLowerer<'a, 'tcx> {
         v
     }
 
+    fn alloc_sym(&mut self, alloc_id: AllocId) -> Result<String> {
+        match self.tcx.global_alloc(alloc_id) {
+            GlobalAlloc::Function { instance } => {
+                Ok(format!("__rust_{}", self.tcx.symbol_name(instance).name))
+            }
+            GlobalAlloc::Static(def_id) => {
+                let instance = Instance::mono(self.tcx, def_id);
+                Ok(format!("__rust_{}", self.tcx.symbol_name(instance).name))
+            }
+            GlobalAlloc::Memory(alloc) => {
+                if let Some(item) = self.const_allocs.get(&alloc_id) {
+                    return Ok(item.sym.clone());
+                }
+                let sym = format!(
+                    "__rust_const_{}_{}",
+                    self.cgu_prefix,
+                    self.const_allocs.len()
+                );
+                // Insert placeholder first so cyclic allocations don't recurse infinitely.
+                self.const_allocs.insert(
+                    alloc_id,
+                    StaticItem {
+                        sym: sym.clone(),
+                        bytes: Vec::new(),
+                        relocs: Vec::new(),
+                    },
+                );
+                let len = alloc.inner().len();
+                let bytes = alloc
+                    .inner()
+                    .inspect_with_uninit_and_ptr_outside_interpreter(0..len)
+                    .to_vec();
+                let mut relocs = Vec::new();
+                for &(off, prov) in alloc.inner().provenance().ptrs().iter() {
+                    let byte_off = off.bytes() as usize;
+                    if byte_off + 2 <= len {
+                        let addend = u16::from_le_bytes([bytes[byte_off], bytes[byte_off + 1]]);
+                        let target_sym = self.alloc_sym(prov.alloc_id())?;
+                        relocs.push((byte_off, target_sym, addend));
+                    }
+                }
+                self.const_allocs.insert(
+                    alloc_id,
+                    StaticItem {
+                        sym: sym.clone(),
+                        bytes,
+                        relocs,
+                    },
+                );
+                Ok(sym)
+            }
+            GlobalAlloc::VTable(ty, dyn_ty) => {
+                let principal = dyn_ty.principal().map(|p| {
+                    self.tcx
+                        .normalize_erasing_late_bound_regions(TypingEnv::fully_monomorphized(), p)
+                });
+                let vtable_id = self.tcx.vtable_allocation((ty, principal));
+                self.alloc_sym(vtable_id)
+            }
+            GlobalAlloc::TypeId { .. } => Ok("__sm83_typeid_stub".to_string()),
+        }
+    }
+
+    fn lower_ptr_to_vreg(
+        &mut self,
+        alloc_id: AllocId,
+        offset: u16,
+        insts: &mut Vec<Inst>,
+    ) -> Result<VReg> {
+        let sym = self.alloc_sym(alloc_id)?;
+        let sym_idx = self.intern_sym(sym);
+        let base = self.fresh_vreg();
+        insts.push(Inst {
+            dst: Some(base),
+            kind: IntKind::U16,
+            op: Op::SymAddr { sym_idx },
+        });
+        if offset == 0 {
+            return Ok(base);
+        }
+        let off_v = self.fresh_vreg();
+        insts.push(Inst {
+            dst: Some(off_v),
+            kind: IntKind::U16,
+            op: Op::Const(offset),
+        });
+        let dst = self.fresh_vreg();
+        insts.push(Inst {
+            dst: Some(dst),
+            kind: IntKind::U16,
+            op: Op::Add(base, off_v),
+        });
+        Ok(dst)
+    }
+
+    fn lower_const_scalar(
+        &mut self,
+        c: &Const<'tcx>,
+        kind: IntKind,
+        insts: &mut Vec<Inst>,
+        span: Span,
+    ) -> Result<VReg> {
+        let cv = c
+            .eval(self.tcx, TypingEnv::fully_monomorphized(), span)
+            .map_err(|_| CodegenError::ConstEval { span })?;
+        match cv {
+            ConstValue::Scalar(Scalar::Ptr(ptr, _)) => {
+                let (prov, off) = ptr.into_raw_parts();
+                self.lower_ptr_to_vreg(prov.alloc_id(), off.bytes() as u16, insts)
+            }
+            _ => {
+                let val = eval_const(c, self.tcx, span)?;
+                let dst = self.fresh_vreg();
+                insts.push(Inst {
+                    dst: Some(dst),
+                    kind,
+                    op: Op::Const(val),
+                });
+                Ok(dst)
+            }
+        }
+    }
+
     fn lower_const_bytes(
         &mut self,
         c: &Const<'tcx>,
@@ -306,42 +444,54 @@ impl<'a, 'tcx> MirLowerer<'a, 'tcx> {
             .map_err(|_| CodegenError::ConstEval { span })?;
         match cv {
             ConstValue::ZeroSized => Ok(()),
-            ConstValue::Scalar(scalar) => {
-                let bits = match scalar {
-                    rustc_middle::mir::interpret::Scalar::Int(int) => int.to_bits(int.size()),
-                    rustc_middle::mir::interpret::Scalar::Ptr(ptr, _) => {
-                        u128::from(ptr.into_raw_parts().1.bytes())
+            ConstValue::Scalar(scalar) => match scalar {
+                Scalar::Int(int) => {
+                    let bytes = int.to_bits(int.size()).to_le_bytes();
+                    for i in 0..usize::from(size).min(bytes.len()) {
+                        let v = self.fresh_vreg();
+                        insts.push(Inst {
+                            dst: Some(v),
+                            kind: IntKind::U8,
+                            op: Op::Const(u16::from(bytes[i])),
+                        });
+                        insts.push(Inst {
+                            dst: None,
+                            kind: IntKind::U8,
+                            op: Op::Store {
+                                addr: dst_addr,
+                                offset: dst_off + i as i16,
+                                val: v,
+                                bits: 8,
+                            },
+                        });
                     }
-                };
-                let bytes = bits.to_le_bytes();
-                for i in 0..usize::from(size).min(bytes.len()) {
-                    let v = self.fresh_vreg();
-                    insts.push(Inst {
-                        dst: Some(v),
-                        kind: IntKind::U8,
-                        op: Op::Const(u16::from(bytes[i])),
-                    });
+                    Ok(())
+                }
+                Scalar::Ptr(ptr, _) => {
+                    let (prov, off) = ptr.into_raw_parts();
+                    let ptr_v =
+                        self.lower_ptr_to_vreg(prov.alloc_id(), off.bytes() as u16, insts)?;
                     insts.push(Inst {
                         dst: None,
-                        kind: IntKind::U8,
+                        kind: IntKind::U16,
                         op: Op::Store {
                             addr: dst_addr,
-                            offset: dst_off + i as i16,
-                            val: v,
-                            bits: 8,
+                            offset: dst_off,
+                            val: ptr_v,
+                            bits: 16,
                         },
                     });
+                    Ok(())
                 }
-                Ok(())
-            }
+            },
             ConstValue::Indirect { alloc_id, offset } => {
                 let alloc = self.tcx.global_alloc(alloc_id).unwrap_memory();
                 let start = offset.bytes() as usize;
+                let end = start + usize::from(size);
                 let bytes = alloc
                     .inner()
-                    .inspect_with_uninit_and_ptr_outside_interpreter(
-                        start..start + usize::from(size),
-                    );
+                    .inspect_with_uninit_and_ptr_outside_interpreter(start..end)
+                    .to_vec();
                 for (i, &b) in bytes.iter().enumerate() {
                     let v = self.fresh_vreg();
                     insts.push(Inst {
@@ -360,10 +510,44 @@ impl<'a, 'tcx> MirLowerer<'a, 'tcx> {
                         },
                     });
                 }
+                let ptrs: Vec<_> = alloc
+                    .inner()
+                    .provenance()
+                    .ptrs()
+                    .iter()
+                    .map(|&(off, prov)| (off.bytes() as usize, prov.alloc_id()))
+                    .collect();
+                for (ptr_off, target_alloc) in ptrs {
+                    if ptr_off >= start && ptr_off + 2 <= end {
+                        let rel = ptr_off - start;
+                        let addend = u16::from_le_bytes([bytes[rel], bytes[rel + 1]]);
+                        let ptr_v = self.lower_ptr_to_vreg(target_alloc, addend, insts)?;
+                        insts.push(Inst {
+                            dst: None,
+                            kind: IntKind::U16,
+                            op: Op::Store {
+                                addr: dst_addr,
+                                offset: dst_off + rel as i16,
+                                val: ptr_v,
+                                bits: 16,
+                            },
+                        });
+                    }
+                }
                 Ok(())
             }
             ConstValue::Slice { alloc_id, meta } => {
-                let _ = alloc_id;
+                let ptr_v = self.lower_ptr_to_vreg(alloc_id, 0, insts)?;
+                insts.push(Inst {
+                    dst: None,
+                    kind: IntKind::U16,
+                    op: Op::Store {
+                        addr: dst_addr,
+                        offset: dst_off,
+                        val: ptr_v,
+                        bits: 16,
+                    },
+                });
                 let meta_v = self.fresh_vreg();
                 insts.push(Inst {
                     dst: Some(meta_v),
@@ -465,6 +649,46 @@ impl<'a, 'tcx> MirLowerer<'a, 'tcx> {
         }
     }
 
+    fn target_vreg_for_local(&mut self, local: Local, kind: IntKind) -> VReg {
+        if self.local_stack_slots.contains_key(&local) {
+            return self.fresh_vreg();
+        }
+        if let Some(&(Some(canon), _)) = self.locals.get(&local) {
+            canon
+        } else {
+            let d = self.fresh_vreg();
+            self.locals.insert(local, (Some(d), Some(kind)));
+            d
+        }
+    }
+
+    fn finish_store_local(
+        &mut self,
+        local: Local,
+        val: VReg,
+        kind: IntKind,
+        insts: &mut Vec<Inst>,
+    ) {
+        if let Some(&slot_off) = self.local_stack_slots.get(&local) {
+            let addr = self.fresh_vreg();
+            insts.push(Inst {
+                dst: Some(addr),
+                kind: IntKind::U16,
+                op: Op::StackAddr { offset: slot_off },
+            });
+            insts.push(Inst {
+                dst: None,
+                kind,
+                op: Op::Store {
+                    addr,
+                    offset: 0,
+                    val,
+                    bits: kind.bits,
+                },
+            });
+        }
+    }
+
     fn alloc_local_stack(&mut self, local: Local, span: Span) -> Result<u16> {
         if let Some(&off) = self.local_stack_slots.get(&local) {
             return Ok(off);
@@ -475,7 +699,7 @@ impl<'a, 'tcx> MirLowerer<'a, 'tcx> {
             .layout_of(rustc_middle::ty::TypingEnv::fully_monomorphized().as_query_input(ty))
             .map_err(|_| CodegenError::UnsupportedType {
                 span,
-                ty: ty.to_string(),
+                ty: rustc_middle::ty::print::with_no_trimmed_paths!(ty.to_string()),
             })?;
         let size = layout.size.bytes().max(1) as u16;
         let off = self.local_stack_bytes;
@@ -720,9 +944,11 @@ impl<'a, 'tcx> MirLowerer<'a, 'tcx> {
             return Ok((vreg, kind));
         }
         let place_ty = self.mono(place.ty(&self.body.local_decls, self.tcx).ty);
-        let kind = int_kind_of(self.tcx, place_ty, span)?.ok_or(CodegenError::UnsupportedType {
-            span,
-            ty: place_ty.to_string(),
+        let kind = int_kind_of(self.tcx, place_ty, span)?.ok_or_else(|| {
+            CodegenError::UnsupportedType {
+                span,
+                ty: rustc_middle::ty::print::with_no_trimmed_paths!(place_ty.to_string()),
+            }
         })?;
         let (addr, offset) = self.lower_place_addr(place, insts, span)?;
         let dst = self.fresh_vreg();
@@ -746,19 +972,14 @@ impl<'a, 'tcx> MirLowerer<'a, 'tcx> {
             }
             Operand::Constant(c) => {
                 let c_ty = self.mono(c.const_.ty());
-                let kind =
-                    int_kind_of(self.tcx, c_ty, span)?.ok_or(CodegenError::UnsupportedType {
+                let kind = int_kind_of(self.tcx, c_ty, span)?.ok_or_else(|| {
+                    CodegenError::UnsupportedType {
                         span,
-                        ty: c_ty.to_string(),
-                    })?;
+                        ty: rustc_middle::ty::print::with_no_trimmed_paths!(c_ty.to_string()),
+                    }
+                })?;
                 let mc = self.mono(c.const_);
-                let val = eval_const(&mc, self.tcx, span)?;
-                let dst = self.fresh_vreg();
-                insts.push(Inst {
-                    dst: Some(dst),
-                    kind,
-                    op: Op::Const(val),
-                });
+                let dst = self.lower_const_scalar(&mc, kind, insts, span)?;
                 Ok((dst, kind))
             }
             Operand::RuntimeChecks(_) => {
@@ -802,7 +1023,7 @@ impl<'a, 'tcx> MirLowerer<'a, 'tcx> {
                     .layout_of(TypingEnv::fully_monomorphized().as_query_input(place_ty))
                     .map_err(|_| CodegenError::UnsupportedType {
                         span,
-                        ty: place_ty.to_string(),
+                        ty: rustc_middle::ty::print::with_no_trimmed_paths!(place_ty.to_string()),
                     })?;
                 let (addr, off) = self.lower_place_addr(place, insts, span)?;
                 let dst = self.fresh_vreg();
@@ -818,17 +1039,94 @@ impl<'a, 'tcx> MirLowerer<'a, 'tcx> {
                             op: Op::Const(idx),
                         });
                     }
-                    rustc_abi::Variants::Multiple { tag_field, .. } => {
+                    rustc_abi::Variants::Multiple {
+                        tag_encoding,
+                        tag_field,
+                        tag,
+                        ..
+                    } => {
                         let tag_off =
                             off + layout.fields.offset(tag_field.as_usize()).bytes() as i16;
+                        let tag_bits = (tag.size(&self.tcx).bytes() * 8).clamp(8, 16) as u8;
+                        let tag_kind = if tag_bits <= 8 {
+                            IntKind::U8
+                        } else {
+                            IntKind::U16
+                        };
+                        let raw_tag = self.fresh_vreg();
                         insts.push(Inst {
-                            dst: Some(dst),
-                            kind: discr_kind,
+                            dst: Some(raw_tag),
+                            kind: tag_kind,
                             op: Op::Load {
                                 addr,
                                 offset: tag_off,
                             },
                         });
+                        match tag_encoding {
+                            rustc_abi::TagEncoding::Direct => {
+                                insts.push(Inst {
+                                    dst: Some(dst),
+                                    kind: discr_kind,
+                                    op: Op::Copy(raw_tag),
+                                });
+                            }
+                            rustc_abi::TagEncoding::Niche {
+                                untagged_variant,
+                                niche_variants,
+                                niche_start,
+                            } => {
+                                if niche_variants.start == niche_variants.last {
+                                    let nv = niche_variants.start.as_u32() as u16;
+                                    let uv = untagged_variant.as_u32() as u16;
+                                    let ns = *niche_start as u16;
+                                    let nsv = self.fresh_vreg();
+                                    insts.push(Inst {
+                                        dst: Some(nsv),
+                                        kind: tag_kind,
+                                        op: Op::Const(ns),
+                                    });
+                                    let cond = if nv == 0 && uv == 1 {
+                                        CmpCond::Ne
+                                    } else {
+                                        CmpCond::Eq
+                                    };
+                                    let cmp_v = self.fresh_vreg();
+                                    insts.push(Inst {
+                                        dst: Some(cmp_v),
+                                        kind: IntKind::BOOL,
+                                        op: Op::Cmp {
+                                            cond,
+                                            signed: false,
+                                            lhs: raw_tag,
+                                            rhs: nsv,
+                                        },
+                                    });
+                                    if (nv == 0 && uv == 1) || (nv == 1 && uv == 0) {
+                                        insts.push(Inst {
+                                            dst: Some(dst),
+                                            kind: discr_kind,
+                                            op: if discr_kind.bits > 8 {
+                                                Op::ZExt(cmp_v)
+                                            } else {
+                                                Op::Copy(cmp_v)
+                                            },
+                                        });
+                                    } else {
+                                        insts.push(Inst {
+                                            dst: Some(dst),
+                                            kind: discr_kind,
+                                            op: Op::Copy(raw_tag),
+                                        });
+                                    }
+                                } else {
+                                    insts.push(Inst {
+                                        dst: Some(dst),
+                                        kind: discr_kind,
+                                        op: Op::Copy(raw_tag),
+                                    });
+                                }
+                            }
+                        }
                     }
                 }
                 Ok((Some(dst), Some(discr_kind)))
@@ -1163,17 +1461,7 @@ impl<'a, 'tcx> MirLowerer<'a, 'tcx> {
                 }
             }
             Rvalue::Discriminant(place) => self.lower_discriminant(place, insts, span),
-            Rvalue::Cast(
-                CastKind::IntToInt
-                | CastKind::IntToFloat
-                | CastKind::Transmute
-                | CastKind::PtrToPtr
-                | CastKind::PointerCoercion(_, _)
-                | CastKind::PointerExposeProvenance
-                | CastKind::PointerWithExposedProvenance,
-                op,
-                target_ty,
-            ) => {
+            Rvalue::Cast(_, op, target_ty) => {
                 let op_ty = self.mono(op.ty(&self.body.local_decls, self.tcx));
                 if let TyKind::FnDef(def_id, substs) = op_ty.kind() {
                     let sym = Instance::try_resolve(
@@ -1184,7 +1472,7 @@ impl<'a, 'tcx> MirLowerer<'a, 'tcx> {
                     )
                     .ok()
                     .flatten()
-                    .map(|inst| self.tcx.symbol_name(inst).name.to_string())
+                    .map(|inst| format!("__rust_{}", self.tcx.symbol_name(inst).name))
                     .unwrap_or_else(|| "__sm83_fn_stub".to_string());
                     let sym_idx = self.intern_sym(sym);
                     let dst = self.fresh_vreg();
@@ -1195,51 +1483,57 @@ impl<'a, 'tcx> MirLowerer<'a, 'tcx> {
                     });
                     return Ok((Some(dst), Some(IntKind::U16)));
                 }
-                let src = match classify_type(self.tcx, op_ty, span)? {
-                    LocalKind::Stack(_) => match op {
-                        Operand::Copy(p) | Operand::Move(p) => {
-                            let (addr, off) = self.lower_place_addr(p, insts, span)?;
-                            let v = self.fresh_vreg();
-                            insts.push(Inst {
-                                dst: Some(v),
-                                kind: IntKind::U16,
-                                op: Op::Load { addr, offset: off },
-                            });
-                            v
-                        }
-                        Operand::Constant(c) => {
-                            let val = eval_const(&self.mono(c.const_), self.tcx, span)?;
-                            let v = self.fresh_vreg();
-                            insts.push(Inst {
-                                dst: Some(v),
-                                kind: IntKind::U16,
-                                op: Op::Const(val),
-                            });
-                            v
-                        }
-                        Operand::RuntimeChecks(_) => {
-                            let v = self.fresh_vreg();
-                            insts.push(Inst {
-                                dst: Some(v),
-                                kind: IntKind::U16,
-                                op: Op::Const(0),
-                            });
-                            v
-                        }
-                    },
+                let (src, src_bits, src_signed) = match classify_type(self.tcx, op_ty, span)? {
+                    LocalKind::Stack(_) => {
+                        let v = match op {
+                            Operand::Copy(p) | Operand::Move(p) => {
+                                let (addr, off) = self.lower_place_addr(p, insts, span)?;
+                                let v = self.fresh_vreg();
+                                insts.push(Inst {
+                                    dst: Some(v),
+                                    kind: IntKind::U16,
+                                    op: Op::Load { addr, offset: off },
+                                });
+                                v
+                            }
+                            Operand::Constant(c) => {
+                                let mc = self.mono(c.const_);
+                                self.lower_const_scalar(&mc, IntKind::U16, insts, span)?
+                            }
+                            Operand::RuntimeChecks(_) => {
+                                let v = self.fresh_vreg();
+                                insts.push(Inst {
+                                    dst: Some(v),
+                                    kind: IntKind::U16,
+                                    op: Op::Const(0),
+                                });
+                                v
+                            }
+                        };
+                        (v, 16u8, false)
+                    }
                     _ => {
-                        let (v, _) = self.lower_operand(op, insts, span)?;
-                        v
+                        let (v, sk) = self.lower_operand(op, insts, span)?;
+                        (v, sk.bits, sk.signed)
                     }
                 };
                 let target_ty = self.mono(*target_ty);
                 let target_kind = int_kind_of(self.tcx, target_ty, span)?;
                 let dst = self.fresh_vreg();
                 let kind = target_kind.unwrap_or(IntKind::U8);
+                let op = if src_bits <= 8 && kind.bits > 8 {
+                    if src_signed {
+                        Op::SExt(src)
+                    } else {
+                        Op::ZExt(src)
+                    }
+                } else {
+                    Op::Copy(src)
+                };
                 insts.push(Inst {
                     dst: Some(dst),
                     kind,
-                    op: Op::Copy(src),
+                    op,
                 });
                 Ok((Some(dst), target_kind))
             }
@@ -1295,21 +1589,42 @@ fn eval_const<'tcx>(c: &Const<'tcx>, tcx: TyCtxt<'tcx>, span: Span) -> Result<u1
     }
 }
 
-pub fn lower_mir<'tcx>(tcx: TyCtxt<'tcx>, instance: Instance<'tcx>) -> Result<FuncIr> {
+pub fn lower_mir<'tcx>(
+    tcx: TyCtxt<'tcx>,
+    instance: Instance<'tcx>,
+    cgu_prefix: &str,
+    const_allocs: &mut BTreeMap<AllocId, StaticItem>,
+) -> Result<FuncIr> {
     let body = tcx.instance_mir(instance.def);
-    let symbol = tcx.symbol_name(instance).name.to_string();
+    let symbol = format!("__rust_{}", tcx.symbol_name(instance).name);
     let mir_text = String::new();
 
-    let mut lowerer = MirLowerer::new(tcx, instance, body);
+    let mut lowerer = MirLowerer::new(tcx, instance, body, cgu_prefix, const_allocs);
+    let mut addr_taken = std::collections::HashSet::new();
+    for data in body.basic_blocks.iter() {
+        for stmt in &data.statements {
+            if let StatementKind::Assign(assign) = &stmt.kind
+                && let (_, Rvalue::Ref(_, _, p) | Rvalue::RawPtr(_, p)) = &**assign
+                && !matches!(p.projection.first(), Some(ProjectionElem::Deref))
+            {
+                addr_taken.insert(p.local);
+            }
+        }
+    }
+
+    let mut entry_params = Vec::new();
+    let mut entry_insts = Vec::new();
     let ret_ty = lowerer.mono(body.return_ty());
     let ret_kind = match classify_type(tcx, ret_ty, body.span)? {
         LocalKind::Zst => None,
         LocalKind::Scalar(k) => Some(k),
-        LocalKind::Stack(_) => Some(IntKind::U16),
+        LocalKind::Stack(size) => {
+            let sret_ptr = lowerer.fresh_vreg();
+            entry_params.push((sret_ptr, IntKind::U16));
+            lowerer.sret = Some((sret_ptr, size));
+            None
+        }
     };
-
-    let mut entry_params = Vec::new();
-    let mut entry_insts = Vec::new();
     for (idx, arg) in body.args_iter().enumerate() {
         let ty = lowerer.mono(body.local_decls[arg].ty);
         let span = body.local_decls[arg].source_info.span;
@@ -1320,7 +1635,27 @@ pub fn lower_mir<'tcx>(tcx: TyCtxt<'tcx>, instance: Instance<'tcx>) -> Result<Fu
             LocalKind::Scalar(kind) => {
                 let vreg = lowerer.fresh_vreg();
                 entry_params.push((vreg, kind));
-                lowerer.locals.insert(arg, (Some(vreg), Some(kind)));
+                if addr_taken.contains(&arg) {
+                    let slot_off = lowerer.alloc_local_stack(arg, span)?;
+                    let dst_addr = lowerer.fresh_vreg();
+                    entry_insts.push(Inst {
+                        dst: Some(dst_addr),
+                        kind: IntKind::U16,
+                        op: Op::StackAddr { offset: slot_off },
+                    });
+                    entry_insts.push(Inst {
+                        dst: None,
+                        kind,
+                        op: Op::Store {
+                            addr: dst_addr,
+                            offset: 0,
+                            val: vreg,
+                            bits: kind.bits,
+                        },
+                    });
+                } else {
+                    lowerer.locals.insert(arg, (Some(vreg), Some(kind)));
+                }
             }
             LocalKind::Stack(size) => {
                 let arg_ptr = lowerer.fresh_vreg();
@@ -1346,16 +1681,19 @@ pub fn lower_mir<'tcx>(tcx: TyCtxt<'tcx>, instance: Instance<'tcx>) -> Result<Fu
         let _ = idx;
     }
 
-    // Pre-allocate VRegs for all non-arg Scalar locals so out-of-order CFG blocks
-    // (where a predecessor has a higher BasicBlock index) always find their locals.
+    // Pre-allocate StackSlots for address-taken Scalar locals, and VRegs for the rest.
     for (local, decl) in body.local_decls.iter_enumerated() {
         if lowerer.locals.contains_key(&local) || lowerer.local_stack_slots.contains_key(&local) {
             continue;
         }
         let ty = lowerer.mono(decl.ty);
         if let LocalKind::Scalar(kind) = classify_type(tcx, ty, decl.source_info.span)? {
-            let vreg = lowerer.fresh_vreg();
-            lowerer.locals.insert(local, (Some(vreg), Some(kind)));
+            if addr_taken.contains(&local) {
+                lowerer.alloc_local_stack(local, decl.source_info.span)?;
+            } else {
+                let vreg = lowerer.fresh_vreg();
+                lowerer.locals.insert(local, (Some(vreg), Some(kind)));
+            }
         }
     }
 
@@ -1483,10 +1821,80 @@ pub fn lower_mir<'tcx>(tcx: TyCtxt<'tcx>, instance: Instance<'tcx>) -> Result<Fu
                                         )
                                         .map_err(|_| CodegenError::UnsupportedType {
                                             span,
-                                            ty: place_ty.to_string(),
+                                            ty: rustc_middle::ty::print::with_no_trimmed_paths!(
+                                                place_ty.to_string()
+                                            ),
                                         })?;
                                     let variant_layout = match &**agg_kind {
                                         AggregateKind::Adt(_, variant_idx, _, _, _) => {
+                                            if let rustc_abi::Variants::Multiple {
+                                                tag_encoding,
+                                                tag_field,
+                                                tag,
+                                                ..
+                                            } = &layout.variants
+                                            {
+                                                let tag_bits = (tag.size(&lowerer.tcx).bytes() * 8)
+                                                    .clamp(8, 16)
+                                                    as u8;
+                                                let tag_kind = if tag_bits <= 8 {
+                                                    IntKind::U8
+                                                } else {
+                                                    IntKind::U16
+                                                };
+                                                let tag_val_opt = match tag_encoding {
+                                                    rustc_abi::TagEncoding::Direct => Some(
+                                                        place_ty
+                                                            .discriminant_for_variant(
+                                                                lowerer.tcx,
+                                                                *variant_idx,
+                                                            )
+                                                            .map(|d| d.val as u16)
+                                                            .unwrap_or(variant_idx.as_u32() as u16),
+                                                    ),
+                                                    rustc_abi::TagEncoding::Niche {
+                                                        untagged_variant,
+                                                        niche_variants,
+                                                        niche_start,
+                                                    } => {
+                                                        if *variant_idx == *untagged_variant {
+                                                            None
+                                                        } else {
+                                                            let rel = variant_idx.as_u32()
+                                                                - niche_variants.start.as_u32();
+                                                            Some(
+                                                                niche_start
+                                                                    .wrapping_add(u128::from(rel))
+                                                                    as u16,
+                                                            )
+                                                        }
+                                                    }
+                                                };
+                                                if let Some(tag_val) = tag_val_opt {
+                                                    let tv = lowerer.fresh_vreg();
+                                                    insts.push(Inst {
+                                                        dst: Some(tv),
+                                                        kind: tag_kind,
+                                                        op: Op::Const(tag_val),
+                                                    });
+                                                    let tag_off = dst_off
+                                                        + layout
+                                                            .fields
+                                                            .offset(tag_field.as_usize())
+                                                            .bytes()
+                                                            as i16;
+                                                    insts.push(Inst {
+                                                        dst: None,
+                                                        kind: tag_kind,
+                                                        op: Op::Store {
+                                                            addr: dst_addr,
+                                                            offset: tag_off,
+                                                            val: tv,
+                                                            bits: tag_bits,
+                                                        },
+                                                    });
+                                                }
+                                            }
                                             let cx = LayoutCx::new(
                                                 lowerer.tcx,
                                                 TypingEnv::fully_monomorphized(),
@@ -1818,64 +2226,142 @@ pub fn lower_mir<'tcx>(tcx: TyCtxt<'tcx>, instance: Instance<'tcx>) -> Result<Fu
                                         .mono(lhs.ty(&lowerer.body.local_decls, lowerer.tcx));
                                     let rty = lowerer
                                         .mono(rhs.ty(&lowerer.body.local_decls, lowerer.tcx));
-                                    let tag = wide_type_tag(place_ty)
-                                        .or_else(|| wide_type_tag(lty))
-                                        .map(|(t, _)| t)
-                                        .unwrap_or("wide");
-                                    let lsize = wide_type_tag(lty).map(|(_, s)| s).unwrap_or(2);
-                                    let rsize = wide_type_tag(rty).map(|(_, s)| s).unwrap_or(2);
-                                    let lp = lowerer
-                                        .lower_stack_operand_ptr(lhs, lsize, &mut insts, span)?;
-                                    let rp = lowerer
-                                        .lower_stack_operand_ptr(rhs, rsize, &mut insts, span)?;
-                                    let dst_p = if dst_off == 0 {
-                                        dst_addr
+                                    if matches!(
+                                        binop,
+                                        BinOp::AddWithOverflow | BinOp::SubWithOverflow
+                                    ) && let Some(op_kind) = try_int_kind_of(lowerer.tcx, lty)
+                                    {
+                                        let (lv, _) =
+                                            lowerer.lower_operand(lhs, &mut insts, span)?;
+                                        let (rv, _) =
+                                            lowerer.lower_operand(rhs, &mut insts, span)?;
+                                        let res = lowerer.fresh_vreg();
+                                        let res_op = if matches!(binop, BinOp::AddWithOverflow) {
+                                            Op::Add(lv, rv)
+                                        } else {
+                                            Op::Sub(lv, rv)
+                                        };
+                                        insts.push(Inst {
+                                            dst: Some(res),
+                                            kind: op_kind,
+                                            op: res_op,
+                                        });
+                                        let ovf = lowerer.fresh_vreg();
+                                        let ovf_op = if matches!(binop, BinOp::AddWithOverflow) {
+                                            Op::Cmp {
+                                                cond: CmpCond::Lt,
+                                                signed: op_kind.signed,
+                                                lhs: res,
+                                                rhs: lv,
+                                            }
+                                        } else {
+                                            Op::Cmp {
+                                                cond: CmpCond::Lt,
+                                                signed: op_kind.signed,
+                                                lhs: lv,
+                                                rhs: rv,
+                                            }
+                                        };
+                                        insts.push(Inst {
+                                            dst: Some(ovf),
+                                            kind: IntKind::BOOL,
+                                            op: ovf_op,
+                                        });
+                                        let (f0_off, f1_off) = lowerer
+                                            .tcx
+                                            .layout_of(
+                                                TypingEnv::fully_monomorphized()
+                                                    .as_query_input(place_ty),
+                                            )
+                                            .map(|l| {
+                                                (
+                                                    l.fields.offset(0).bytes() as i16,
+                                                    l.fields.offset(1).bytes() as i16,
+                                                )
+                                            })
+                                            .unwrap_or((0, i16::from(op_kind.bits / 8)));
+                                        insts.push(Inst {
+                                            dst: None,
+                                            kind: op_kind,
+                                            op: Op::Store {
+                                                addr: dst_addr,
+                                                offset: dst_off + f0_off,
+                                                val: res,
+                                                bits: op_kind.bits,
+                                            },
+                                        });
+                                        insts.push(Inst {
+                                            dst: None,
+                                            kind: IntKind::BOOL,
+                                            op: Op::Store {
+                                                addr: dst_addr,
+                                                offset: dst_off + f1_off,
+                                                val: ovf,
+                                                bits: 8,
+                                            },
+                                        });
                                     } else {
-                                        let o = lowerer.fresh_vreg();
+                                        let tag = wide_type_tag(place_ty)
+                                            .or_else(|| wide_type_tag(lty))
+                                            .map(|(t, _)| t)
+                                            .unwrap_or("wide");
+                                        let lsize = wide_type_tag(lty).map(|(_, s)| s).unwrap_or(2);
+                                        let rsize = wide_type_tag(rty).map(|(_, s)| s).unwrap_or(2);
+                                        let lp = lowerer.lower_stack_operand_ptr(
+                                            lhs, lsize, &mut insts, span,
+                                        )?;
+                                        let rp = lowerer.lower_stack_operand_ptr(
+                                            rhs, rsize, &mut insts, span,
+                                        )?;
+                                        let dst_p = if dst_off == 0 {
+                                            dst_addr
+                                        } else {
+                                            let o = lowerer.fresh_vreg();
+                                            insts.push(Inst {
+                                                dst: Some(o),
+                                                kind: IntKind::U16,
+                                                op: Op::Const(dst_off as u16),
+                                            });
+                                            let p = lowerer.fresh_vreg();
+                                            insts.push(Inst {
+                                                dst: Some(p),
+                                                kind: IntKind::U16,
+                                                op: Op::Add(dst_addr, o),
+                                            });
+                                            p
+                                        };
+                                        let op_name = match binop {
+                                            BinOp::Add | BinOp::AddUnchecked => "add",
+                                            BinOp::Sub | BinOp::SubUnchecked => "sub",
+                                            BinOp::Mul | BinOp::MulUnchecked => "mul",
+                                            BinOp::Div => "div",
+                                            BinOp::Rem => "rem",
+                                            BinOp::BitAnd => "and",
+                                            BinOp::BitOr => "or",
+                                            BinOp::BitXor => "xor",
+                                            BinOp::Shl | BinOp::ShlUnchecked => "shl",
+                                            BinOp::Shr | BinOp::ShrUnchecked => "shr",
+                                            BinOp::AddWithOverflow => "add_ovf",
+                                            BinOp::SubWithOverflow => "sub_ovf",
+                                            BinOp::MulWithOverflow => "mul_ovf",
+                                            _ => "binop",
+                                        };
+                                        let sym_idx =
+                                            lowerer.intern_sym(format!("__sm83_{op_name}_{tag}"));
                                         insts.push(Inst {
-                                            dst: Some(o),
+                                            dst: None,
                                             kind: IntKind::U16,
-                                            op: Op::Const(dst_off as u16),
+                                            op: Op::Call {
+                                                sym_idx,
+                                                args: vec![
+                                                    (dst_p, IntKind::U16),
+                                                    (lp, IntKind::U16),
+                                                    (rp, IntKind::U16),
+                                                ],
+                                                has_ret: false,
+                                            },
                                         });
-                                        let p = lowerer.fresh_vreg();
-                                        insts.push(Inst {
-                                            dst: Some(p),
-                                            kind: IntKind::U16,
-                                            op: Op::Add(dst_addr, o),
-                                        });
-                                        p
-                                    };
-                                    let op_name = match binop {
-                                        BinOp::Add | BinOp::AddUnchecked => "add",
-                                        BinOp::Sub | BinOp::SubUnchecked => "sub",
-                                        BinOp::Mul | BinOp::MulUnchecked => "mul",
-                                        BinOp::Div => "div",
-                                        BinOp::Rem => "rem",
-                                        BinOp::BitAnd => "and",
-                                        BinOp::BitOr => "or",
-                                        BinOp::BitXor => "xor",
-                                        BinOp::Shl | BinOp::ShlUnchecked => "shl",
-                                        BinOp::Shr | BinOp::ShrUnchecked => "shr",
-                                        BinOp::AddWithOverflow => "add_ovf",
-                                        BinOp::SubWithOverflow => "sub_ovf",
-                                        BinOp::MulWithOverflow => "mul_ovf",
-                                        _ => "binop",
-                                    };
-                                    let sym_idx =
-                                        lowerer.intern_sym(format!("__sm83_{op_name}_{tag}"));
-                                    insts.push(Inst {
-                                        dst: None,
-                                        kind: IntKind::U16,
-                                        op: Op::Call {
-                                            sym_idx,
-                                            args: vec![
-                                                (dst_p, IntKind::U16),
-                                                (lp, IntKind::U16),
-                                                (rp, IntKind::U16),
-                                            ],
-                                            has_ret: false,
-                                        },
-                                    });
+                                    }
                                 }
                                 Rvalue::UnaryOp(unop, op) => {
                                     let op_ty =
@@ -1941,8 +2427,72 @@ pub fn lower_mir<'tcx>(tcx: TyCtxt<'tcx>, instance: Instance<'tcx>) -> Result<Fu
                         }
                     }
                 }
-                StatementKind::SetDiscriminant { .. }
-                | StatementKind::StorageLive(_)
+                StatementKind::SetDiscriminant {
+                    place,
+                    variant_index,
+                } => {
+                    let place_ty = lowerer.mono(place.ty(body, tcx).ty);
+                    if let Ok(LocalKind::Stack(_)) = classify_type(tcx, place_ty, span)
+                        && let Ok(layout) =
+                            tcx.layout_of(TypingEnv::fully_monomorphized().as_query_input(place_ty))
+                        && let rustc_abi::Variants::Multiple {
+                            tag_encoding,
+                            tag_field,
+                            tag,
+                            ..
+                        } = &layout.variants
+                    {
+                        let tag_bits = (tag.size(&tcx).bytes() * 8).clamp(8, 16) as u8;
+                        let tag_kind = if tag_bits <= 8 {
+                            IntKind::U8
+                        } else {
+                            IntKind::U16
+                        };
+                        let tag_val_opt = match tag_encoding {
+                            rustc_abi::TagEncoding::Direct => Some(
+                                place_ty
+                                    .discriminant_for_variant(tcx, *variant_index)
+                                    .map(|d| d.val as u16)
+                                    .unwrap_or(variant_index.as_u32() as u16),
+                            ),
+                            rustc_abi::TagEncoding::Niche {
+                                untagged_variant,
+                                niche_variants,
+                                niche_start,
+                            } => {
+                                if *variant_index == *untagged_variant {
+                                    None
+                                } else {
+                                    let rel =
+                                        variant_index.as_u32() - niche_variants.start.as_u32();
+                                    Some(niche_start.wrapping_add(u128::from(rel)) as u16)
+                                }
+                            }
+                        };
+                        if let Some(tag_val) = tag_val_opt {
+                            let (addr, off) = lowerer.lower_place_addr(place, &mut insts, span)?;
+                            let tv = lowerer.fresh_vreg();
+                            insts.push(Inst {
+                                dst: Some(tv),
+                                kind: tag_kind,
+                                op: Op::Const(tag_val),
+                            });
+                            let tag_off =
+                                off + layout.fields.offset(tag_field.as_usize()).bytes() as i16;
+                            insts.push(Inst {
+                                dst: None,
+                                kind: tag_kind,
+                                op: Op::Store {
+                                    addr,
+                                    offset: tag_off,
+                                    val: tv,
+                                    bits: tag_bits,
+                                },
+                            });
+                        }
+                    }
+                }
+                StatementKind::StorageLive(_)
                 | StatementKind::StorageDead(_)
                 | StatementKind::FakeRead(_)
                 | StatementKind::AscribeUserType(_, _)
@@ -1957,6 +2507,38 @@ pub fn lower_mir<'tcx>(tcx: TyCtxt<'tcx>, instance: Instance<'tcx>) -> Result<Fu
                         let (src, _) = lowerer.lower_operand(&cno.src, &mut insts, span)?;
                         let (dst, _) = lowerer.lower_operand(&cno.dst, &mut insts, span)?;
                         let (count, _) = lowerer.lower_operand(&cno.count, &mut insts, span)?;
+                        let src_ty = lowerer.mono(cno.src.ty(body, tcx));
+                        let elem_sz = match src_ty.kind() {
+                            TyKind::RawPtr(pointee, _) => tcx
+                                .layout_of(
+                                    TypingEnv::fully_monomorphized().as_query_input(*pointee),
+                                )
+                                .map(|l| l.size.bytes() as u16)
+                                .unwrap_or(1),
+                            _ => 1,
+                        };
+                        let byte_len = if elem_sz == 1 {
+                            count
+                        } else {
+                            let sz = lowerer.fresh_vreg();
+                            insts.push(Inst {
+                                dst: Some(sz),
+                                kind: IntKind::U16,
+                                op: Op::Const(elem_sz),
+                            });
+                            let mul_sym = lowerer.intern_sym("__sm83_mul16".to_string());
+                            let prod = lowerer.fresh_vreg();
+                            insts.push(Inst {
+                                dst: Some(prod),
+                                kind: IntKind::U16,
+                                op: Op::Call {
+                                    sym_idx: mul_sym,
+                                    args: vec![(count, IntKind::U16), (sz, IntKind::U16)],
+                                    has_ret: true,
+                                },
+                            });
+                            prod
+                        };
                         let sym_idx = lowerer.intern_sym("__sm83_memcpy".to_string());
                         insts.push(Inst {
                             dst: None,
@@ -1966,7 +2548,7 @@ pub fn lower_mir<'tcx>(tcx: TyCtxt<'tcx>, instance: Instance<'tcx>) -> Result<Fu
                                 args: vec![
                                     (dst, IntKind::U16),
                                     (src, IntKind::U16),
-                                    (count, IntKind::U16),
+                                    (byte_len, IntKind::U16),
                                 ],
                                 has_ret: false,
                             },
@@ -1980,17 +2562,48 @@ pub fn lower_mir<'tcx>(tcx: TyCtxt<'tcx>, instance: Instance<'tcx>) -> Result<Fu
         let span = term_data.source_info.span;
         let term = match &term_data.kind {
             TerminatorKind::Return => {
-                let ret = if let Some(&slot_off) = lowerer
+                let ret = if let Some((sret_ptr, size)) = lowerer.sret {
+                    if let Some(&slot_off) = lowerer
+                        .local_stack_slots
+                        .get(&rustc_middle::mir::RETURN_PLACE)
+                    {
+                        let src_addr = lowerer.fresh_vreg();
+                        insts.push(Inst {
+                            dst: Some(src_addr),
+                            kind: IntKind::U16,
+                            op: Op::StackAddr { offset: slot_off },
+                        });
+                        insts.push(Inst {
+                            dst: None,
+                            kind: IntKind::U16,
+                            op: Op::MemCopy {
+                                dst: sret_ptr,
+                                src: src_addr,
+                                size,
+                            },
+                        });
+                    }
+                    None
+                } else if let Some(&slot_off) = lowerer
                     .local_stack_slots
                     .get(&rustc_middle::mir::RETURN_PLACE)
                 {
-                    let addr = lowerer.fresh_vreg();
+                    let src_addr = lowerer.fresh_vreg();
                     insts.push(Inst {
-                        dst: Some(addr),
+                        dst: Some(src_addr),
                         kind: IntKind::U16,
                         op: Op::StackAddr { offset: slot_off },
                     });
-                    Some(addr)
+                    let val = lowerer.fresh_vreg();
+                    insts.push(Inst {
+                        dst: Some(val),
+                        kind: ret_kind.unwrap_or(IntKind::U8),
+                        op: Op::Load {
+                            addr: src_addr,
+                            offset: 0,
+                        },
+                    });
+                    Some(val)
                 } else {
                     match lowerer.locals.get(&rustc_middle::mir::RETURN_PLACE) {
                         Some(&(Some(v), _)) => Some(v),
@@ -2126,6 +2739,7 @@ pub fn lower_mir<'tcx>(tcx: TyCtxt<'tcx>, instance: Instance<'tcx>) -> Result<Fu
             } => {
                 let callee_ty = lowerer.mono(func.ty(body, tcx));
                 let mut fn_ptr_vreg = None;
+                let mut intrinsic_name = None;
                 let sym_opt = match callee_ty.kind() {
                     TyKind::FnDef(def_id, substs) => {
                         let inst = Instance::try_resolve(
@@ -2137,7 +2751,10 @@ pub fn lower_mir<'tcx>(tcx: TyCtxt<'tcx>, instance: Instance<'tcx>) -> Result<Fu
                         .ok()
                         .flatten()
                         .ok_or(CodegenError::UnsupportedTerminator { span, kind: "Call" })?;
-                        Some(tcx.symbol_name(inst).name.to_string())
+                        if let rustc_middle::ty::InstanceKind::Intrinsic(intr_id) = inst.def {
+                            intrinsic_name = Some(tcx.item_name(intr_id).as_str().to_string());
+                        }
+                        Some(format!("__rust_{}", tcx.symbol_name(inst).name))
                     }
                     _ => {
                         let (fp, _) = lowerer.lower_operand(func, &mut insts, span)?;
@@ -2145,97 +2762,485 @@ pub fn lower_mir<'tcx>(tcx: TyCtxt<'tcx>, instance: Instance<'tcx>) -> Result<Fu
                         None
                     }
                 };
-                let mut lowered_args = Vec::new();
-                for arg in args {
-                    let arg_ty = lowerer.mono(arg.node.ty(body, tcx));
-                    match classify_type(tcx, arg_ty, span)? {
-                        LocalKind::Zst => {}
-                        LocalKind::Scalar(_) => {
-                            lowered_args.push(lowerer.lower_operand(&arg.node, &mut insts, span)?);
+                let mut handled_intrinsic = false;
+                if let Some(ref iname) = intrinsic_name {
+                    match iname.as_str() {
+                        "volatile_load" if args.len() == 1 => {
+                            let (addr, _) =
+                                lowerer.lower_operand(&args[0].node, &mut insts, span)?;
+                            let dest_ty = lowerer.mono(destination.ty(body, tcx).ty);
+                            if let LocalKind::Scalar(dest_kind) = classify_type(tcx, dest_ty, span)?
+                            {
+                                let dst = lowerer.target_vreg_for_local(destination.local, dest_kind);
+                                insts.push(Inst {
+                                    dst: Some(dst),
+                                    kind: dest_kind,
+                                    op: Op::Load { addr, offset: 0 },
+                                });
+                                lowerer.finish_store_local(
+                                    destination.local,
+                                    dst,
+                                    dest_kind,
+                                    &mut insts,
+                                );
+                            }
+                            handled_intrinsic = true;
                         }
-                        LocalKind::Stack(size) => {
-                            let ptr = lowerer
-                                .lower_stack_operand_ptr(&arg.node, size, &mut insts, span)?;
-                            lowered_args.push((ptr, IntKind::U16));
+                        "volatile_store" if args.len() == 2 => {
+                            let (addr, _) =
+                                lowerer.lower_operand(&args[0].node, &mut insts, span)?;
+                            let (val, val_kind) =
+                                lowerer.lower_operand(&args[1].node, &mut insts, span)?;
+                            insts.push(Inst {
+                                dst: None,
+                                kind: val_kind,
+                                op: Op::Store {
+                                    addr,
+                                    offset: 0,
+                                    val,
+                                    bits: val_kind.bits,
+                                },
+                            });
+                            handled_intrinsic = true;
                         }
+                        "abort_immediate" => {
+                            let sym_idx = lowerer.intern_sym("__sm83_abort".to_string());
+                            insts.push(Inst {
+                                dst: None,
+                                kind: IntKind::U8,
+                                op: Op::Call {
+                                    sym_idx,
+                                    args: Vec::new(),
+                                    has_ret: false,
+                                },
+                            });
+                            handled_intrinsic = true;
+                        }
+                        "ptr_offset_from_unsigned" if args.len() == 2 => {
+                            let (lhs, _) =
+                                lowerer.lower_operand(&args[0].node, &mut insts, span)?;
+                            let (rhs, _) =
+                                lowerer.lower_operand(&args[1].node, &mut insts, span)?;
+                            let ptr_ty = lowerer.mono(args[0].node.ty(body, tcx));
+                            let elem_size = match ptr_ty.kind() {
+                                TyKind::RawPtr(pointee, _) => tcx
+                                    .layout_of(
+                                        TypingEnv::fully_monomorphized().as_query_input(*pointee),
+                                    )
+                                    .map(|l| (l.size.bytes() as u16).max(1))
+                                    .unwrap_or(1),
+                                _ => 1,
+                            };
+                            let diff = lowerer.fresh_vreg();
+                            insts.push(Inst {
+                                dst: Some(diff),
+                                kind: IntKind::U16,
+                                op: Op::Sub(lhs, rhs),
+                            });
+                            let res = if elem_size > 1 {
+                                let sz = lowerer.fresh_vreg();
+                                insts.push(Inst {
+                                    dst: Some(sz),
+                                    kind: IntKind::U16,
+                                    op: Op::Const(elem_size),
+                                });
+                                let sym_idx = lowerer.intern_sym("__sm83_udiv16".to_string());
+                                let q = lowerer.fresh_vreg();
+                                insts.push(Inst {
+                                    dst: Some(q),
+                                    kind: IntKind::U16,
+                                    op: Op::Call {
+                                        sym_idx,
+                                        args: vec![(diff, IntKind::U16), (sz, IntKind::U16)],
+                                        has_ret: true,
+                                    },
+                                });
+                                q
+                            } else {
+                                diff
+                            };
+                            let dst =
+                                lowerer.target_vreg_for_local(destination.local, IntKind::U16);
+                            insts.push(Inst {
+                                dst: Some(dst),
+                                kind: IntKind::U16,
+                                op: Op::Copy(res),
+                            });
+                            lowerer.finish_store_local(
+                                destination.local,
+                                dst,
+                                IntKind::U16,
+                                &mut insts,
+                            );
+                            handled_intrinsic = true;
+                        }
+                        "saturating_sub" if args.len() == 2 => {
+                            let arg_ty = lowerer.mono(args[0].node.ty(body, tcx));
+                            if let Some(kind) = try_int_kind_of(tcx, arg_ty)
+                                && !kind.signed
+                            {
+                                let (lhs, _) =
+                                    lowerer.lower_operand(&args[0].node, &mut insts, span)?;
+                                let (rhs, _) =
+                                    lowerer.lower_operand(&args[1].node, &mut insts, span)?;
+                                let helper = if kind.bits <= 8 {
+                                    "__sm83_usat_sub8"
+                                } else {
+                                    "__sm83_usat_sub16"
+                                };
+                                let sym_idx = lowerer.intern_sym(helper.to_string());
+                                let dst = lowerer.target_vreg_for_local(destination.local, kind);
+                                insts.push(Inst {
+                                    dst: Some(dst),
+                                    kind,
+                                    op: Op::Call {
+                                        sym_idx,
+                                        args: vec![(lhs, kind), (rhs, kind)],
+                                        has_ret: true,
+                                    },
+                                });
+                                lowerer.finish_store_local(
+                                    destination.local,
+                                    dst,
+                                    kind,
+                                    &mut insts,
+                                );
+                                handled_intrinsic = true;
+                            }
+                        }
+                        "size_of_val" if args.len() == 1 => {
+                            let arg_ty = lowerer.mono(args[0].node.ty(body, tcx));
+                            let val_v = match arg_ty.kind() {
+                                TyKind::RawPtr(pointee, _) | TyKind::Ref(_, pointee, _) => {
+                                    match pointee.kind() {
+                                        TyKind::Slice(elem) => {
+                                            let elem_sz = tcx
+                                                .layout_of(
+                                                    TypingEnv::fully_monomorphized()
+                                                        .as_query_input(*elem),
+                                                )
+                                                .map(|l| l.size.bytes() as u16)
+                                                .unwrap_or(1);
+                                            let ptr = lowerer.lower_stack_operand_ptr(
+                                                &args[0].node,
+                                                4,
+                                                &mut insts,
+                                                span,
+                                            )?;
+                                            let len = lowerer.fresh_vreg();
+                                            insts.push(Inst {
+                                                dst: Some(len),
+                                                kind: IntKind::U16,
+                                                op: Op::Load {
+                                                    addr: ptr,
+                                                    offset: 2,
+                                                },
+                                            });
+                                            if elem_sz == 1 {
+                                                len
+                                            } else {
+                                                let sz = lowerer.fresh_vreg();
+                                                insts.push(Inst {
+                                                    dst: Some(sz),
+                                                    kind: IntKind::U16,
+                                                    op: Op::Const(elem_sz),
+                                                });
+                                                let sym_idx =
+                                                    lowerer.intern_sym("__sm83_mul16".to_string());
+                                                let prod = lowerer.fresh_vreg();
+                                                insts.push(Inst {
+                                                    dst: Some(prod),
+                                                    kind: IntKind::U16,
+                                                    op: Op::Call {
+                                                        sym_idx,
+                                                        args: vec![
+                                                            (len, IntKind::U16),
+                                                            (sz, IntKind::U16),
+                                                        ],
+                                                        has_ret: true,
+                                                    },
+                                                });
+                                                prod
+                                            }
+                                        }
+                                        TyKind::Str => {
+                                            let ptr = lowerer.lower_stack_operand_ptr(
+                                                &args[0].node,
+                                                4,
+                                                &mut insts,
+                                                span,
+                                            )?;
+                                            let len = lowerer.fresh_vreg();
+                                            insts.push(Inst {
+                                                dst: Some(len),
+                                                kind: IntKind::U16,
+                                                op: Op::Load {
+                                                    addr: ptr,
+                                                    offset: 2,
+                                                },
+                                            });
+                                            len
+                                        }
+                                        _ => {
+                                            let sz = tcx
+                                                .layout_of(
+                                                    TypingEnv::fully_monomorphized()
+                                                        .as_query_input(*pointee),
+                                                )
+                                                .map(|l| l.size.bytes() as u16)
+                                                .unwrap_or(0);
+                                            let v = lowerer.fresh_vreg();
+                                            insts.push(Inst {
+                                                dst: Some(v),
+                                                kind: IntKind::U16,
+                                                op: Op::Const(sz),
+                                            });
+                                            v
+                                        }
+                                    }
+                                }
+                                _ => {
+                                    let v = lowerer.fresh_vreg();
+                                    insts.push(Inst {
+                                        dst: Some(v),
+                                        kind: IntKind::U16,
+                                        op: Op::Const(0),
+                                    });
+                                    v
+                                }
+                            };
+                            let dst =
+                                lowerer.target_vreg_for_local(destination.local, IntKind::U16);
+                            insts.push(Inst {
+                                dst: Some(dst),
+                                kind: IntKind::U16,
+                                op: Op::Copy(val_v),
+                            });
+                            lowerer.finish_store_local(
+                                destination.local,
+                                dst,
+                                IntKind::U16,
+                                &mut insts,
+                            );
+                            handled_intrinsic = true;
+                        }
+                        "copy" if args.len() == 3 => {
+                            let (src, _) =
+                                lowerer.lower_operand(&args[0].node, &mut insts, span)?;
+                            let (dst, _) =
+                                lowerer.lower_operand(&args[1].node, &mut insts, span)?;
+                            let (count, _) =
+                                lowerer.lower_operand(&args[2].node, &mut insts, span)?;
+                            let src_ty = lowerer.mono(args[0].node.ty(body, tcx));
+                            let elem_sz = match src_ty.kind() {
+                                TyKind::RawPtr(pointee, _) => tcx
+                                    .layout_of(
+                                        TypingEnv::fully_monomorphized().as_query_input(*pointee),
+                                    )
+                                    .map(|l| l.size.bytes() as u16)
+                                    .unwrap_or(1),
+                                _ => 1,
+                            };
+                            let byte_len = if elem_sz == 1 {
+                                count
+                            } else {
+                                let sz = lowerer.fresh_vreg();
+                                insts.push(Inst {
+                                    dst: Some(sz),
+                                    kind: IntKind::U16,
+                                    op: Op::Const(elem_sz),
+                                });
+                                let mul_sym = lowerer.intern_sym("__sm83_mul16".to_string());
+                                let prod = lowerer.fresh_vreg();
+                                insts.push(Inst {
+                                    dst: Some(prod),
+                                    kind: IntKind::U16,
+                                    op: Op::Call {
+                                        sym_idx: mul_sym,
+                                        args: vec![(count, IntKind::U16), (sz, IntKind::U16)],
+                                        has_ret: true,
+                                    },
+                                });
+                                prod
+                            };
+                            let sym_idx = lowerer.intern_sym("__sm83_memmove".to_string());
+                            insts.push(Inst {
+                                dst: None,
+                                kind: IntKind::U16,
+                                op: Op::Call {
+                                    sym_idx,
+                                    args: vec![
+                                        (dst, IntKind::U16),
+                                        (src, IntKind::U16),
+                                        (byte_len, IntKind::U16),
+                                    ],
+                                    has_ret: false,
+                                },
+                            });
+                            handled_intrinsic = true;
+                        }
+                        "integer_min" if args.len() == 2 => {
+                            let arg_ty = lowerer.mono(args[0].node.ty(body, tcx));
+                            if let Some(kind) = try_int_kind_of(tcx, arg_ty) {
+                                let (lhs, _) =
+                                    lowerer.lower_operand(&args[0].node, &mut insts, span)?;
+                                let (rhs, _) =
+                                    lowerer.lower_operand(&args[1].node, &mut insts, span)?;
+                                let cmp = lowerer.fresh_vreg();
+                                insts.push(Inst {
+                                    dst: Some(cmp),
+                                    kind: IntKind::BOOL,
+                                    op: Op::Cmp {
+                                        cond: CmpCond::Lt,
+                                        signed: kind.signed,
+                                        lhs,
+                                        rhs,
+                                    },
+                                });
+                                let dst = lowerer.target_vreg_for_local(destination.local, kind);
+                                // min(a, b) = (mask & (a ^ b)) ^ b where mask = 0 - cmp
+                                let zero = lowerer.fresh_vreg();
+                                insts.push(Inst {
+                                    dst: Some(zero),
+                                    kind,
+                                    op: Op::Const(0),
+                                });
+                                let ext = if kind.bits > 8 {
+                                    let e = lowerer.fresh_vreg();
+                                    insts.push(Inst {
+                                        dst: Some(e),
+                                        kind,
+                                        op: Op::ZExt(cmp),
+                                    });
+                                    e
+                                } else {
+                                    cmp
+                                };
+                                let mask = lowerer.fresh_vreg();
+                                insts.push(Inst {
+                                    dst: Some(mask),
+                                    kind,
+                                    op: Op::Sub(zero, ext),
+                                });
+                                let xab = lowerer.fresh_vreg();
+                                insts.push(Inst {
+                                    dst: Some(xab),
+                                    kind,
+                                    op: Op::Xor(lhs, rhs),
+                                });
+                                let masked = lowerer.fresh_vreg();
+                                insts.push(Inst {
+                                    dst: Some(masked),
+                                    kind,
+                                    op: Op::And(mask, xab),
+                                });
+                                insts.push(Inst {
+                                    dst: Some(dst),
+                                    kind,
+                                    op: Op::Xor(masked, rhs),
+                                });
+                                lowerer.finish_store_local(
+                                    destination.local,
+                                    dst,
+                                    kind,
+                                    &mut insts,
+                                );
+                                handled_intrinsic = true;
+                            }
+                        }
+                        _ => {}
                     }
                 }
-                if !destination.projection.is_empty() {
-                    return Err(CodegenError::UnsupportedPlaceProjection {
-                        span,
-                        detail: "CallDest".to_string(),
-                    });
+                if !handled_intrinsic
+                    && sym_opt
+                        .as_deref()
+                        .is_some_and(|s| s.contains("18precondition_check"))
+                {
+                    handled_intrinsic = true;
                 }
-                let dest_ty = lowerer.mono(destination.ty(body, tcx).ty);
-                let make_call_op = |lowerer: &mut MirLowerer<'_, 'tcx>, has_ret: bool| {
-                    if let Some(sym) = sym_opt {
-                        let sym_idx = lowerer.intern_sym(sym);
-                        Op::Call {
-                            sym_idx,
-                            args: lowered_args,
-                            has_ret,
-                        }
-                    } else {
-                        Op::CallIndirect {
-                            fn_ptr: fn_ptr_vreg.unwrap(),
-                            args: lowered_args,
-                            has_ret,
+                if !handled_intrinsic {
+                    let mut lowered_args = Vec::new();
+                    for arg in args {
+                        let arg_ty = lowerer.mono(arg.node.ty(body, tcx));
+                        match classify_type(tcx, arg_ty, span)? {
+                            LocalKind::Zst => {}
+                            LocalKind::Scalar(_) => {
+                                lowered_args
+                                    .push(lowerer.lower_operand(&arg.node, &mut insts, span)?);
+                            }
+                            LocalKind::Stack(size) => {
+                                let ptr = lowerer
+                                    .lower_stack_operand_ptr(&arg.node, size, &mut insts, span)?;
+                                lowered_args.push((ptr, IntKind::U16));
+                            }
                         }
                     }
-                };
-                match classify_type(tcx, dest_ty, span)? {
-                    LocalKind::Zst => {
-                        lowerer.locals.insert(destination.local, (None, None));
-                        let op = make_call_op(&mut lowerer, false);
-                        insts.push(Inst {
-                            dst: None,
-                            kind: IntKind::U8,
-                            op,
+                    if !destination.projection.is_empty() {
+                        return Err(CodegenError::UnsupportedPlaceProjection {
+                            span,
+                            detail: "CallDest".to_string(),
                         });
                     }
-                    LocalKind::Scalar(dest_kind) => {
-                        let dst = if let Some(&(Some(canon), _)) =
-                            lowerer.locals.get(&destination.local)
-                        {
-                            canon
+                    let dest_ty = lowerer.mono(destination.ty(body, tcx).ty);
+                    let make_call_op = |lowerer: &mut MirLowerer<'_, 'tcx>,
+                                        args: Vec<(VReg, IntKind)>,
+                                        has_ret: bool| {
+                        if let Some(sym) = sym_opt {
+                            let sym_idx = lowerer.intern_sym(sym);
+                            Op::Call {
+                                sym_idx,
+                                args,
+                                has_ret,
+                            }
                         } else {
-                            let d = lowerer.fresh_vreg();
-                            lowerer
-                                .locals
-                                .insert(destination.local, (Some(d), Some(dest_kind)));
-                            d
-                        };
-                        let op = make_call_op(&mut lowerer, true);
-                        insts.push(Inst {
-                            dst: Some(dst),
-                            kind: dest_kind,
-                            op,
-                        });
-                    }
-                    LocalKind::Stack(size) => {
-                        let ret_ptr = lowerer.fresh_vreg();
-                        let op = make_call_op(&mut lowerer, true);
-                        insts.push(Inst {
-                            dst: Some(ret_ptr),
-                            kind: IntKind::U16,
-                            op,
-                        });
-                        let slot_off = lowerer.alloc_local_stack(destination.local, span)?;
-                        let dst_addr = lowerer.fresh_vreg();
-                        insts.push(Inst {
-                            dst: Some(dst_addr),
-                            kind: IntKind::U16,
-                            op: Op::StackAddr { offset: slot_off },
-                        });
-                        insts.push(Inst {
-                            dst: None,
-                            kind: IntKind::U16,
-                            op: Op::MemCopy {
-                                dst: dst_addr,
-                                src: ret_ptr,
-                                size,
-                            },
-                        });
+                            Op::CallIndirect {
+                                fn_ptr: fn_ptr_vreg.unwrap(),
+                                args,
+                                has_ret,
+                            }
+                        }
+                    };
+                    match classify_type(tcx, dest_ty, span)? {
+                        LocalKind::Zst => {
+                            lowerer.locals.insert(destination.local, (None, None));
+                            let op = make_call_op(&mut lowerer, lowered_args, false);
+                            insts.push(Inst {
+                                dst: None,
+                                kind: IntKind::U8,
+                                op,
+                            });
+                        }
+                        LocalKind::Scalar(dest_kind) => {
+                            let dst = lowerer.target_vreg_for_local(destination.local, dest_kind);
+                            let op = make_call_op(&mut lowerer, lowered_args, true);
+                            insts.push(Inst {
+                                dst: Some(dst),
+                                kind: dest_kind,
+                                op,
+                            });
+                            lowerer.finish_store_local(
+                                destination.local,
+                                dst,
+                                dest_kind,
+                                &mut insts,
+                            );
+                        }
+                        LocalKind::Stack(_size) => {
+                            let slot_off = lowerer.alloc_local_stack(destination.local, span)?;
+                            let dst_addr = lowerer.fresh_vreg();
+                            insts.push(Inst {
+                                dst: Some(dst_addr),
+                                kind: IntKind::U16,
+                                op: Op::StackAddr { offset: slot_off },
+                            });
+                            lowered_args.insert(0, (dst_addr, IntKind::U16));
+                            let op = make_call_op(&mut lowerer, lowered_args, false);
+                            insts.push(Inst {
+                                dst: None,
+                                kind: IntKind::U8,
+                                op,
+                            });
+                        }
                     }
                 }
                 match target {
@@ -2292,6 +3297,7 @@ pub fn lower_mir<'tcx>(tcx: TyCtxt<'tcx>, instance: Instance<'tcx>) -> Result<Fu
             term,
         });
     }
+    lowerer.blocks.sort_by_key(|b| b.id.0);
 
     Ok(FuncIr {
         symbol,

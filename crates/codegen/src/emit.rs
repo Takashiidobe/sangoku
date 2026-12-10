@@ -7,21 +7,56 @@ use crate::error::{CodegenError, Result};
 use crate::ir::CmpCond;
 use crate::regalloc::{AllocatedFn, Sm83Op};
 
-pub fn assembly_text(funcs: &[AllocatedFn], statics: &[(String, Vec<u8>)]) -> String {
+pub struct StaticItem {
+    pub sym: String,
+    pub bytes: Vec<u8>,
+    pub relocs: Vec<(usize, String, u16)>,
+}
+
+fn emit_db_bytes(out: &mut String, bytes: &[u8]) {
+    for chunk in bytes.chunks(16) {
+        let _ = write!(out, "    db ");
+        for (i, b) in chunk.iter().enumerate() {
+            if i > 0 {
+                let _ = write!(out, ", ");
+            }
+            let _ = write!(out, "${b:02X}");
+        }
+        let _ = writeln!(out);
+    }
+}
+
+pub fn assembly_text(funcs: &[AllocatedFn], statics: &[StaticItem]) -> String {
     let mut out = String::new();
     let mut cmp_id = 0usize;
-    for (sym, bytes) in statics {
+    for item in statics {
+        let sym = &item.sym;
+        let bytes = &item.bytes;
         let _ = writeln!(out, "SECTION \"{sym}\", ROM0");
         let _ = writeln!(out, "{sym}::");
-        for chunk in bytes.chunks(16) {
-            let _ = write!(out, "    db ");
-            for (i, b) in chunk.iter().enumerate() {
-                if i > 0 {
-                    let _ = write!(out, ", ");
+        if item.relocs.is_empty() {
+            emit_db_bytes(&mut out, bytes);
+        } else {
+            let mut relocs = item.relocs.clone();
+            relocs.sort_by_key(|(off, _, _)| *off);
+            let mut cursor = 0usize;
+            for (off, target, addend) in relocs {
+                if off > cursor && off <= bytes.len() {
+                    emit_db_bytes(&mut out, &bytes[cursor..off]);
+                    cursor = off;
                 }
-                let _ = write!(out, "${b:02X}");
+                if cursor == off && off + 2 <= bytes.len() {
+                    if addend == 0 {
+                        let _ = writeln!(out, "    dw {target}");
+                    } else {
+                        let _ = writeln!(out, "    dw {target} + {addend}");
+                    }
+                    cursor = off + 2;
+                }
             }
-            let _ = writeln!(out);
+            if cursor < bytes.len() {
+                emit_db_bytes(&mut out, &bytes[cursor..]);
+            }
         }
     }
     for func in funcs {
@@ -65,8 +100,14 @@ pub fn assembly_text(funcs: &[AllocatedFn], statics: &[(String, Vec<u8>)]) -> St
                 Sm83Op::AddAR8(r) => {
                     let _ = writeln!(out, "    add a, {}", r.name());
                 }
+                Sm83Op::AddAImm(imm) => {
+                    let _ = writeln!(out, "    add a, ${imm:02X}");
+                }
                 Sm83Op::AdcAR8(r) => {
                     let _ = writeln!(out, "    adc a, {}", r.name());
+                }
+                Sm83Op::AdcAImm(imm) => {
+                    let _ = writeln!(out, "    adc a, ${imm:02X}");
                 }
                 Sm83Op::SubR8(r) => {
                     let _ = writeln!(out, "    sub a, {}", r.name());
@@ -304,7 +345,224 @@ pub fn assembly_text(funcs: &[AllocatedFn], statics: &[(String, Vec<u8>)]) -> St
             }
         }
     }
+    emit_sm83_helpers(&mut out, funcs);
     out
+}
+
+fn emit_sm83_helpers(out: &mut String, funcs: &[AllocatedFn]) {
+    let mut need_udiv16 = false;
+    let mut need_urem16 = false;
+    let mut need_mul8 = false;
+    let mut need_mul16 = false;
+    let mut need_usat_sub8 = false;
+    let mut need_usat_sub16 = false;
+    let mut need_abort = false;
+    let mut need_memcpy = false;
+    let mut need_memmove = false;
+    for f in funcs {
+        for op in &f.ops {
+            if let Sm83Op::Call(sym) = op {
+                match sym.as_str() {
+                    "__sm83_udiv16" => need_udiv16 = true,
+                    "__sm83_urem16" => need_urem16 = true,
+                    "__sm83_mul8" => need_mul8 = true,
+                    "__sm83_mul16" => need_mul16 = true,
+                    "__sm83_usat_sub8" => need_usat_sub8 = true,
+                    "__sm83_usat_sub16" => need_usat_sub16 = true,
+                    "__sm83_abort" => need_abort = true,
+                    "__sm83_memcpy" => need_memcpy = true,
+                    "__sm83_memmove" => {
+                        need_memmove = true;
+                        need_memcpy = true;
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+    if need_udiv16 || need_urem16 {
+        // Input: BC = dividend, DE = divisor. Output: BC = quotient, HL = remainder.
+        let _ = writeln!(
+            out,
+            r#"SECTION "__sm83_udiv16_core", ROM0
+__sm83_udiv16::
+    ld hl, $0000
+    ld a, 16
+.loop:
+    sla c
+    rl b
+    rl l
+    rl h
+    push af
+    ld a, l
+    sub a, e
+    ld l, a
+    ld a, h
+    sbc a, d
+    ld h, a
+    jr nc, .ge
+    ld a, l
+    add a, e
+    ld l, a
+    ld a, h
+    adc a, d
+    ld h, a
+    pop af
+    jr .next
+.ge:
+    pop af
+    inc c
+.next:
+    dec a
+    jr nz, .loop
+    ret
+SECTION "__sm83_urem16", ROM0
+__sm83_urem16::
+    call __sm83_udiv16
+    ld b, h
+    ld c, l
+    ret"#
+        );
+    }
+    if need_mul8 {
+        let _ = writeln!(
+            out,
+            r#"SECTION "__sm83_mul8", ROM0
+__sm83_mul8::
+    ld c, a
+    xor a, a
+    ld d, 8
+.loop:
+    srl c
+    jr nc, .skip
+    add a, b
+.skip:
+    sla b
+    dec d
+    jr nz, .loop
+    ret"#
+        );
+    }
+    if need_mul16 {
+        let _ = writeln!(
+            out,
+            r#"SECTION "__sm83_mul16", ROM0
+__sm83_mul16::
+    ld hl, $0000
+    ld a, 16
+.loop:
+    srl d
+    rr e
+    jr nc, .skip
+    add hl, bc
+.skip:
+    sla c
+    rl b
+    dec a
+    jr nz, .loop
+    ld b, h
+    ld c, l
+    ret"#
+        );
+    }
+    if need_usat_sub8 {
+        let _ = writeln!(
+            out,
+            r#"SECTION "__sm83_usat_sub8", ROM0
+__sm83_usat_sub8::
+    sub a, b
+    ret nc
+    xor a, a
+    ret"#
+        );
+    }
+    if need_usat_sub16 {
+        let _ = writeln!(
+            out,
+            r#"SECTION "__sm83_usat_sub16", ROM0
+__sm83_usat_sub16::
+    ld a, c
+    sub a, e
+    ld c, a
+    ld a, b
+    sbc a, d
+    ld b, a
+    ret nc
+    ld bc, $0000
+    ret"#
+        );
+    }
+    if need_abort {
+        let _ = writeln!(
+            out,
+            r#"SECTION "__sm83_abort", ROM0
+__sm83_abort::
+    ld a, $01
+    halt
+    jr __sm83_abort"#
+        );
+    }
+    if need_memcpy {
+        let _ = writeln!(
+            out,
+            r#"SECTION "__sm83_memcpy", ROM0
+__sm83_memcpy::
+    ld hl, sp+2
+    ld a, [hl+]
+    ld h, [hl]
+    ld l, a
+.loop:
+    ld a, h
+    or a, l
+    ret z
+    ld a, [de]
+    ld [bc], a
+    inc de
+    inc bc
+    dec hl
+    jr .loop"#
+        );
+    }
+    if need_memmove {
+        let _ = writeln!(
+            out,
+            r#"SECTION "__sm83_memmove", ROM0
+__sm83_memmove::
+    ld a, b
+    cp a, d
+    jp c, __sm83_memcpy
+    jr nz, .backward
+    ld a, c
+    cp a, e
+    jp c, __sm83_memcpy
+    ret z
+.backward:
+    ld hl, sp+2
+    ld a, [hl+]
+    ld h, [hl]
+    ld l, a
+    push hl
+    add hl, bc
+    ld b, h
+    ld c, l
+    pop hl
+    push hl
+    add hl, de
+    ld d, h
+    ld e, l
+    pop hl
+.bloop:
+    ld a, h
+    or a, l
+    ret z
+    dec bc
+    dec de
+    ld a, [de]
+    ld [bc], a
+    dec hl
+    jr .bloop"#
+        );
+    }
 }
 
 pub fn write_object(funcs: &[AllocatedFn], path: &Path) -> Result<()> {

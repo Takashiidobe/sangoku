@@ -96,7 +96,9 @@ pub enum Sm83Op {
     LdR16Imm(Reg16, u16),
     LdR16Sym(Reg16, String),
     AddAR8(Reg8),
+    AddAImm(u8),
     AdcAR8(Reg8),
+    AdcAImm(u8),
     SubR8(Reg8),
     SbcAR8(Reg8),
     AndR8(Reg8),
@@ -161,9 +163,11 @@ fn inst_uses_defs(inst: &MInst) -> (Vec<VReg>, Vec<VReg>) {
         | MInst::LoadImm { dst, .. }
         | MInst::StackAddr { dst, .. }
         | MInst::SymAddr { dst, .. } => (vec![], vec![*dst]),
-        MInst::Mov { dst, src, .. } | MInst::Neg { dst, src } | MInst::Not { dst, src, .. } => {
-            (vec![*src], vec![*dst])
-        }
+        MInst::Mov { dst, src, .. }
+        | MInst::Neg { dst, src }
+        | MInst::Not { dst, src, .. }
+        | MInst::ZExt { dst, src }
+        | MInst::SExt { dst, src } => (vec![*src], vec![*dst]),
         MInst::Add { dst, lhs, rhs, .. }
         | MInst::Sub { dst, lhs, rhs, .. }
         | MInst::And { dst, lhs, rhs, .. }
@@ -198,6 +202,7 @@ struct AllocState<'a> {
     locs: HashMap<VReg, Loc>,
     spill_slots: HashMap<VReg, u16>,
     next_spill: u16,
+    sp_adjust: u16,
     ops: Vec<Sm83Op>,
 }
 
@@ -209,6 +214,7 @@ impl<'a> AllocState<'a> {
             locs: HashMap::new(),
             spill_slots: HashMap::new(),
             next_spill: local_stack_bytes,
+            sp_adjust: 0,
             ops: Vec::new(),
         }
     }
@@ -262,6 +268,7 @@ impl<'a> AllocState<'a> {
 
     fn spill_reg_to_slot(&mut self, v: VReg) -> Result<u16> {
         let slot = self.ensure_spill_slot(v)?;
+        let adj_slot = slot + self.sp_adjust;
         let Some(loc) = self.locs.get(&v).copied() else {
             return Ok(slot);
         };
@@ -276,7 +283,7 @@ impl<'a> AllocState<'a> {
                     }
                     self.ops.push(Sm83Op::LdR8R8(Reg8::A, r));
                     self.ops
-                        .push(Sm83Op::LdHlSp(if need_a { slot + 2 } else { slot }));
+                        .push(Sm83Op::LdHlSp(if need_a { adj_slot + 2 } else { adj_slot }));
                     self.ops.push(Sm83Op::LdHlFromR8(Reg8::A));
                     if need_a {
                         self.ops.push(Sm83Op::Pop(Reg16::HL));
@@ -286,8 +293,11 @@ impl<'a> AllocState<'a> {
                     if hl_live {
                         self.ops.push(Sm83Op::Push(Reg16::HL));
                     }
-                    self.ops
-                        .push(Sm83Op::LdHlSp(if hl_live { slot + 2 } else { slot }));
+                    self.ops.push(Sm83Op::LdHlSp(if hl_live {
+                        adj_slot + 2
+                    } else {
+                        adj_slot
+                    }));
                     self.ops.push(Sm83Op::LdHlFromR8(r));
                     if hl_live {
                         self.ops.push(Sm83Op::Pop(Reg16::HL));
@@ -305,18 +315,18 @@ impl<'a> AllocState<'a> {
                     {
                         self.ops.push(Sm83Op::LdR8R8(free_p.lo(), lo));
                         self.ops.push(Sm83Op::LdR8R8(free_p.hi(), hi));
-                        self.ops.push(Sm83Op::LdHlSp(slot));
+                        self.ops.push(Sm83Op::LdHlSp(adj_slot));
                         self.ops.push(Sm83Op::LdHlFromR8(free_p.lo()));
                         self.ops.push(Sm83Op::IncHl);
                         self.ops.push(Sm83Op::LdHlFromR8(free_p.hi()));
                     } else {
                         self.ops.push(Sm83Op::Push(Reg16::HL));
                         self.ops.push(Sm83Op::LdR8R8(Reg8::A, Reg8::L));
-                        self.ops.push(Sm83Op::LdHlSp(slot + 2));
+                        self.ops.push(Sm83Op::LdHlSp(adj_slot + 2));
                         self.ops.push(Sm83Op::LdHlFromR8(Reg8::A));
                         self.ops.push(Sm83Op::Pop(Reg16::HL));
                         self.ops.push(Sm83Op::LdR8R8(Reg8::A, Reg8::H));
-                        self.ops.push(Sm83Op::LdHlSp(slot + 1));
+                        self.ops.push(Sm83Op::LdHlSp(adj_slot + 1));
                         self.ops.push(Sm83Op::LdHlFromR8(Reg8::A));
                     }
                 } else {
@@ -324,8 +334,11 @@ impl<'a> AllocState<'a> {
                     if hl_live {
                         self.ops.push(Sm83Op::Push(Reg16::HL));
                     }
-                    self.ops
-                        .push(Sm83Op::LdHlSp(if hl_live { slot + 2 } else { slot }));
+                    self.ops.push(Sm83Op::LdHlSp(if hl_live {
+                        adj_slot + 2
+                    } else {
+                        adj_slot
+                    }));
                     self.ops.push(Sm83Op::LdHlFromR8(p.lo()));
                     self.ops.push(Sm83Op::IncHl);
                     self.ops.push(Sm83Op::LdHlFromR8(p.hi()));
@@ -341,12 +354,16 @@ impl<'a> AllocState<'a> {
     }
 
     fn load_slot_into8(&mut self, slot: u16, r: Reg8) {
+        let adj_slot = slot + self.sp_adjust;
         let hl_live = !self.is_free16(Reg16::HL) && r != Reg8::H && r != Reg8::L;
         if hl_live {
             self.ops.push(Sm83Op::Push(Reg16::HL));
         }
-        self.ops
-            .push(Sm83Op::LdHlSp(if hl_live { slot + 2 } else { slot }));
+        self.ops.push(Sm83Op::LdHlSp(if hl_live {
+            adj_slot + 2
+        } else {
+            adj_slot
+        }));
         self.ops.push(Sm83Op::LdR8FromHl(r));
         if hl_live {
             self.ops.push(Sm83Op::Pop(Reg16::HL));
@@ -354,9 +371,10 @@ impl<'a> AllocState<'a> {
     }
 
     fn load_slot_into16(&mut self, slot: u16, p: Reg16) {
+        let adj_slot = slot + self.sp_adjust;
         if p == Reg16::HL {
             // Load via A into H/L? Better: ld hl, sp+slot; ld a, [hl]; inc hl; ld h, [hl]; ld l, a!
-            self.ops.push(Sm83Op::LdHlSp(slot));
+            self.ops.push(Sm83Op::LdHlSp(adj_slot));
             self.ops.push(Sm83Op::LdR8FromHl(Reg8::A));
             self.ops.push(Sm83Op::IncHl);
             self.ops.push(Sm83Op::LdR8FromHl(Reg8::H));
@@ -366,8 +384,11 @@ impl<'a> AllocState<'a> {
             if hl_live {
                 self.ops.push(Sm83Op::Push(Reg16::HL));
             }
-            self.ops
-                .push(Sm83Op::LdHlSp(if hl_live { slot + 2 } else { slot }));
+            self.ops.push(Sm83Op::LdHlSp(if hl_live {
+                adj_slot + 2
+            } else {
+                adj_slot
+            }));
             self.ops.push(Sm83Op::LdR8FromHl(p.lo()));
             self.ops.push(Sm83Op::IncHl);
             self.ops.push(Sm83Op::LdR8FromHl(p.hi()));
@@ -564,6 +585,19 @@ impl<'a> AllocState<'a> {
     }
 }
 
+fn emit_add_hl_offset(state: &mut AllocState, offset: i16) {
+    if offset == 0 {
+        return;
+    }
+    let off = offset as u16;
+    state.ops.push(Sm83Op::LdR8R8(Reg8::A, Reg8::L));
+    state.ops.push(Sm83Op::AddAImm((off & 0xff) as u8));
+    state.ops.push(Sm83Op::LdR8R8(Reg8::L, Reg8::A));
+    state.ops.push(Sm83Op::LdR8R8(Reg8::A, Reg8::H));
+    state.ops.push(Sm83Op::AdcAImm(((off >> 8) & 0xff) as u8));
+    state.ops.push(Sm83Op::LdR8R8(Reg8::H, Reg8::A));
+}
+
 pub fn allocate(lowered: LoweredFunc) -> Result<AllocatedFn> {
     let n = lowered.blocks.len();
     let mut live_in: Vec<HashSet<VReg>> = vec![HashSet::new(); n];
@@ -631,9 +665,6 @@ pub fn allocate(lowered: LoweredFunc) -> Result<AllocatedFn> {
             state.locs.insert(v, Loc::Spill(slot));
         }
         state.ops.clear();
-        if b_idx > 0 {
-            state.ops.push(Sm83Op::Label(label(b_idx)));
-        }
 
         // Precompute next-use distances per instruction in this block.
         let m = bb.insts.len();
@@ -653,7 +684,8 @@ pub fn allocate(lowered: LoweredFunc) -> Result<AllocatedFn> {
             next_uses[i] = map;
         }
 
-        // Handle entry Args together at the start of bb0 so incoming registers don't clobber each other.
+        // Handle entry Args together at the start of bb0 (before .bb0: label if bb0 is a branch target)
+        // so incoming registers don't clobber each other and loop back-edges agree on Loc::Spill.
         let mut start_idx = 0;
         if b_idx == 0 {
             let mut arg_reg_cursor = 0usize;
@@ -709,6 +741,19 @@ pub fn allocate(lowered: LoweredFunc) -> Result<AllocatedFn> {
                     break;
                 }
             }
+            if !bb.preds.is_empty() && start_idx > 0 {
+                let arg_vregs: HashSet<VReg> = bb.insts[..start_idx]
+                    .iter()
+                    .filter_map(|inst| match inst {
+                        MInst::Arg { dst, .. } => Some(*dst),
+                        _ => None,
+                    })
+                    .collect();
+                state.flush_all_live(&arg_vregs)?;
+            }
+        }
+        if b_idx > 0 || !bb.preds.is_empty() {
+            state.ops.push(Sm83Op::Label(label(b_idx)));
         }
 
         for (i_idx, inst) in bb.insts.iter().enumerate().skip(start_idx) {
@@ -740,6 +785,26 @@ pub fn allocate(lowered: LoweredFunc) -> Result<AllocatedFn> {
                             state.ops.push(Sm83Op::LdR8R8(d.hi(), s.hi()));
                         }
                     }
+                }
+                MInst::ZExt { dst, src } => {
+                    let s = state.ensure_in_reg8(*src, &Reg8::ALL, nu, &[])?;
+                    let d = state.alloc16(*dst, &[Reg16::BC, Reg16::DE, Reg16::HL], nu, &[])?;
+                    if d.lo() != s {
+                        state.ops.push(Sm83Op::LdR8R8(d.lo(), s));
+                    }
+                    state.ops.push(Sm83Op::LdR8Imm(d.hi(), 0));
+                }
+                MInst::SExt { dst, src } => {
+                    let s = state.ensure_in_reg8(*src, &[Reg8::A], nu, &[])?;
+                    state.vacate8(Reg8::A)?;
+                    if s != Reg8::A {
+                        state.ops.push(Sm83Op::LdR8R8(Reg8::A, s));
+                    }
+                    let d = state.alloc16(*dst, &[Reg16::BC, Reg16::DE, Reg16::HL], nu, &[])?;
+                    state.ops.push(Sm83Op::LdR8R8(d.lo(), Reg8::A));
+                    state.ops.push(Sm83Op::AddAR8(Reg8::A));
+                    state.ops.push(Sm83Op::SbcAR8(Reg8::A));
+                    state.ops.push(Sm83Op::LdR8R8(d.hi(), Reg8::A));
                 }
                 MInst::Neg { dst, src } => {
                     let s = state.ensure_in_reg8(*src, &Reg8::ALL, nu, &[])?;
@@ -993,54 +1058,51 @@ pub fn allocate(lowered: LoweredFunc) -> Result<AllocatedFn> {
                     offset,
                     bits,
                 } => {
-                    let a = state.ensure_in_reg16(*addr, &[Reg16::HL], nu, &[])?;
-                    if a != Reg16::HL {
-                        state.vacate16(Reg16::HL)?;
-                        state.ops.push(Sm83Op::LdR8R8(Reg8::L, a.lo()));
-                        state.ops.push(Sm83Op::LdR8R8(Reg8::H, a.hi()));
-                    }
-                    if *offset != 0 {
-                        state.vacate8(Reg8::A)?;
-                        state.ops.push(Sm83Op::LdR8R8(Reg8::A, Reg8::L));
-                        state
-                            .ops
-                            .push(Sm83Op::LdR8Imm(Reg8::L, (*offset as u16) as u8));
-                        // Actually use add a, imm? Let's use LdR8Imm + AddAR8 or add hl, bc.
-                        // Even simpler: emit SetHlOffset in emit.rs or add a, imm!
-                        state.ops.pop();
-                        state.ops.pop();
-                        let scratch = Reg8::B;
-                        let need_b = !state.is_free8(scratch);
-                        if need_b {
-                            state.vacate8(scratch)?;
-                        }
-                        state
-                            .ops
-                            .push(Sm83Op::LdR8Imm(scratch, (*offset as u16 & 0xff) as u8));
-                        state.ops.push(Sm83Op::LdR8R8(Reg8::A, Reg8::L));
-                        state.ops.push(Sm83Op::AddAR8(scratch));
-                        state.ops.push(Sm83Op::LdR8R8(Reg8::L, Reg8::A));
-                        state.ops.push(Sm83Op::LdR8Imm(
-                            scratch,
-                            ((*offset as u16 >> 8) & 0xff) as u8,
-                        ));
-                        state.ops.push(Sm83Op::LdR8R8(Reg8::A, Reg8::H));
-                        state.ops.push(Sm83Op::AdcAR8(scratch));
-                        state.ops.push(Sm83Op::LdR8R8(Reg8::H, Reg8::A));
-                    }
-                    if !nu.contains_key(addr) {
-                        state.clear_vreg(*addr);
-                    }
+                    let mutate_hl = *offset != 0 || *bits > 8;
+                    let a = if mutate_hl {
+                        state.ensure_in_reg16(*addr, &[Reg16::BC, Reg16::DE], nu, &[Reg16::HL])?
+                    } else {
+                        state.ensure_in_reg16(*addr, &[Reg16::HL], nu, &[])?
+                    };
                     if *bits <= 8 {
                         let d = state.alloc8(
                             *dst,
                             &[Reg8::A, Reg8::B, Reg8::C],
                             nu,
-                            &[Reg8::H, Reg8::L],
+                            &[Reg8::H, Reg8::L, a.lo(), a.hi()],
                         )?;
+                        if *offset != 0 && d != Reg8::A {
+                            state.vacate8(Reg8::A)?;
+                        }
+                        if a != Reg16::HL {
+                            state.vacate16(Reg16::HL)?;
+                            state.ops.push(Sm83Op::LdR8R8(Reg8::L, a.lo()));
+                            state.ops.push(Sm83Op::LdR8R8(Reg8::H, a.hi()));
+                        }
+                        emit_add_hl_offset(&mut state, *offset);
+                        if !nu.contains_key(addr) {
+                            state.clear_vreg(*addr);
+                        }
                         state.ops.push(Sm83Op::LdR8FromHl(d));
                     } else {
-                        let d = state.alloc16(*dst, &[Reg16::BC, Reg16::DE], nu, &[Reg16::HL])?;
+                        let d = state.alloc16(
+                            *dst,
+                            &[Reg16::BC, Reg16::DE],
+                            nu,
+                            &[Reg16::HL, a],
+                        )?;
+                        if *offset != 0 {
+                            state.vacate8(Reg8::A)?;
+                        }
+                        if a != Reg16::HL {
+                            state.vacate16(Reg16::HL)?;
+                            state.ops.push(Sm83Op::LdR8R8(Reg8::L, a.lo()));
+                            state.ops.push(Sm83Op::LdR8R8(Reg8::H, a.hi()));
+                        }
+                        emit_add_hl_offset(&mut state, *offset);
+                        if !nu.contains_key(addr) {
+                            state.clear_vreg(*addr);
+                        }
                         state.ops.push(Sm83Op::LdR8FromHl(d.lo()));
                         state.ops.push(Sm83Op::IncHl);
                         state.ops.push(Sm83Op::LdR8FromHl(d.hi()));
@@ -1053,34 +1115,40 @@ pub fn allocate(lowered: LoweredFunc) -> Result<AllocatedFn> {
                     bits,
                 } => {
                     if *bits <= 8 {
-                        let v = state.ensure_in_reg8(*val, &Reg8::GPRS, nu, &[Reg8::H, Reg8::L])?;
-                        let a = state.ensure_in_reg16(*addr, &[Reg16::HL], nu, &[])?;
+                        let v = if *offset != 0 {
+                            state.ensure_in_reg8(
+                                *val,
+                                &[Reg8::B, Reg8::C, Reg8::D, Reg8::E],
+                                nu,
+                                &[Reg8::A, Reg8::H, Reg8::L],
+                            )?
+                        } else {
+                            state.ensure_in_reg8(*val, &Reg8::GPRS, nu, &[Reg8::H, Reg8::L])?
+                        };
+                        let a = if *offset != 0 {
+                            let forbid: &[Reg16] = match v {
+                                Reg8::B | Reg8::C => &[Reg16::HL, Reg16::BC],
+                                Reg8::D | Reg8::E => &[Reg16::HL, Reg16::DE],
+                                _ => &[Reg16::HL],
+                            };
+                            state.ensure_in_reg16(*addr, &[Reg16::BC, Reg16::DE], nu, forbid)?
+                        } else {
+                            let forbid: &[Reg16] = match v {
+                                Reg8::B | Reg8::C => &[Reg16::BC],
+                                Reg8::D | Reg8::E => &[Reg16::DE],
+                                _ => &[],
+                            };
+                            state.ensure_in_reg16(*addr, &[Reg16::HL], nu, forbid)?
+                        };
+                        if *offset != 0 {
+                            state.vacate8(Reg8::A)?;
+                        }
                         if a != Reg16::HL {
                             state.vacate16(Reg16::HL)?;
                             state.ops.push(Sm83Op::LdR8R8(Reg8::L, a.lo()));
                             state.ops.push(Sm83Op::LdR8R8(Reg8::H, a.hi()));
                         }
-                        if *offset != 0 {
-                            state.vacate8(Reg8::A)?;
-                            let scratch = [Reg8::B, Reg8::C, Reg8::D, Reg8::E]
-                                .into_iter()
-                                .find(|&r| r != v)
-                                .unwrap();
-                            state.vacate8(scratch)?;
-                            state
-                                .ops
-                                .push(Sm83Op::LdR8Imm(scratch, (*offset as u16 & 0xff) as u8));
-                            state.ops.push(Sm83Op::LdR8R8(Reg8::A, Reg8::L));
-                            state.ops.push(Sm83Op::AddAR8(scratch));
-                            state.ops.push(Sm83Op::LdR8R8(Reg8::L, Reg8::A));
-                            state.ops.push(Sm83Op::LdR8Imm(
-                                scratch,
-                                ((*offset as u16 >> 8) & 0xff) as u8,
-                            ));
-                            state.ops.push(Sm83Op::LdR8R8(Reg8::A, Reg8::H));
-                            state.ops.push(Sm83Op::AdcAR8(scratch));
-                            state.ops.push(Sm83Op::LdR8R8(Reg8::H, Reg8::A));
-                        }
+                        emit_add_hl_offset(&mut state, *offset);
                         state.ops.push(Sm83Op::LdHlFromR8(v));
                     } else {
                         let v = state.ensure_in_reg16(
@@ -1089,12 +1157,19 @@ pub fn allocate(lowered: LoweredFunc) -> Result<AllocatedFn> {
                             nu,
                             &[Reg16::HL],
                         )?;
-                        let a = state.ensure_in_reg16(*addr, &[Reg16::HL], nu, &[v])?;
-                        if a != Reg16::HL {
-                            state.vacate16(Reg16::HL)?;
-                            state.ops.push(Sm83Op::LdR8R8(Reg8::L, a.lo()));
-                            state.ops.push(Sm83Op::LdR8R8(Reg8::H, a.hi()));
+                        let a = state.ensure_in_reg16(
+                            *addr,
+                            &[Reg16::BC, Reg16::DE],
+                            nu,
+                            &[Reg16::HL, v],
+                        )?;
+                        if *offset != 0 {
+                            state.vacate8(Reg8::A)?;
                         }
+                        state.vacate16(Reg16::HL)?;
+                        state.ops.push(Sm83Op::LdR8R8(Reg8::L, a.lo()));
+                        state.ops.push(Sm83Op::LdR8R8(Reg8::H, a.hi()));
+                        emit_add_hl_offset(&mut state, *offset);
                         state.ops.push(Sm83Op::LdHlFromR8(v.lo()));
                         state.ops.push(Sm83Op::IncHl);
                         state.ops.push(Sm83Op::LdHlFromR8(v.hi()));
@@ -1186,24 +1261,6 @@ pub fn allocate(lowered: LoweredFunc) -> Result<AllocatedFn> {
                             stack_args.push((arg, bits));
                         }
                     }
-                    for &(arg, bits, r8, r16) in &reg_args {
-                        if bits <= 8 {
-                            let target = r8.unwrap();
-                            let cur = state.ensure_in_reg8(arg, &[target], nu, &[])?;
-                            if cur != target {
-                                state.vacate8(target)?;
-                                state.ops.push(Sm83Op::LdR8R8(target, cur));
-                            }
-                        } else {
-                            let target = r16.unwrap();
-                            let cur = state.ensure_in_reg16(arg, &[target], nu, &[])?;
-                            if cur != target {
-                                state.vacate16(target)?;
-                                state.ops.push(Sm83Op::LdR8R8(target.lo(), cur.lo()));
-                                state.ops.push(Sm83Op::LdR8R8(target.hi(), cur.hi()));
-                            }
-                        }
-                    }
                     let mut pushed_bytes = 0i16;
                     for &(arg, bits) in stack_args.iter().rev() {
                         if bits <= 8 {
@@ -1229,11 +1286,73 @@ pub fn allocate(lowered: LoweredFunc) -> Result<AllocatedFn> {
                             state.ops.push(Sm83Op::Push(p));
                         }
                         pushed_bytes += 2;
+                        state.sp_adjust += 2;
+                    }
+                    let mut placed8: Vec<Reg8> = Vec::new();
+                    let mut placed16: Vec<Reg16> = Vec::new();
+                    for &(arg, bits, r8, r16) in &reg_args {
+                        if bits <= 8 {
+                            let target = r8.unwrap();
+                            let cur = match state.locs.get(&arg).copied() {
+                                Some(Loc::R8(r)) if r == target => target,
+                                Some(Loc::R8(old)) if placed8.contains(&old) => {
+                                    state.vacate8(target)?;
+                                    state.ops.push(Sm83Op::LdR8R8(target, old));
+                                    state.occupant[target as usize] = Some(arg);
+                                    target
+                                }
+                                _ => {
+                                    let cur = state.ensure_in_reg8(arg, &[target], nu, &placed8)?;
+                                    if cur != target {
+                                        state.vacate8(target)?;
+                                        state.ops.push(Sm83Op::LdR8R8(target, cur));
+                                        state.set8(target, arg);
+                                    }
+                                    target
+                                }
+                            };
+                            let _ = cur;
+                            placed8.push(target);
+                            if matches!(target, Reg8::B | Reg8::C) && !placed16.contains(&Reg16::BC)
+                            {
+                                placed16.push(Reg16::BC);
+                            } else if matches!(target, Reg8::D | Reg8::E)
+                                && !placed16.contains(&Reg16::DE)
+                            {
+                                placed16.push(Reg16::DE);
+                            }
+                        } else {
+                            let target = r16.unwrap();
+                            match state.locs.get(&arg).copied() {
+                                Some(Loc::R16(p)) if p == target => {}
+                                Some(Loc::R16(old)) if placed16.contains(&old) => {
+                                    state.vacate16(target)?;
+                                    state.ops.push(Sm83Op::LdR8R8(target.lo(), old.lo()));
+                                    state.ops.push(Sm83Op::LdR8R8(target.hi(), old.hi()));
+                                    state.occupant[target.lo() as usize] = Some(arg);
+                                    state.occupant[target.hi() as usize] = Some(arg);
+                                }
+                                _ => {
+                                    let cur =
+                                        state.ensure_in_reg16(arg, &[target], nu, &placed16)?;
+                                    if cur != target {
+                                        state.vacate16(target)?;
+                                        state.ops.push(Sm83Op::LdR8R8(target.lo(), cur.lo()));
+                                        state.ops.push(Sm83Op::LdR8R8(target.hi(), cur.hi()));
+                                        state.set16(target, arg);
+                                    }
+                                }
+                            }
+                            placed16.push(target);
+                            placed8.push(target.lo());
+                            placed8.push(target.hi());
+                        }
                     }
                     state.occupant = [None; 7];
                     state.ops.push(Sm83Op::Call(sym.clone()));
                     if pushed_bytes > 0 {
                         state.ops.push(Sm83Op::AddSp(pushed_bytes));
+                        state.sp_adjust = 0;
                     }
                     match dst {
                         Some((d, bits)) if *bits <= 8 => {
@@ -1301,13 +1420,19 @@ pub fn allocate(lowered: LoweredFunc) -> Result<AllocatedFn> {
                     then_bb,
                     else_bb,
                 } => {
-                    let c = state.ensure_in_reg8(*cond, &[Reg8::A], nu, &[])?;
-                    if c != Reg8::A {
-                        state.vacate8(Reg8::A)?;
-                        state.ops.push(Sm83Op::LdR8R8(Reg8::A, c));
-                    }
-                    state.ops.push(Sm83Op::OrR8(Reg8::A));
                     state.flush_all_live(&live_out[b_idx])?;
+                    if state.bits(*cond) <= 8 {
+                        let c = state.ensure_in_reg8(*cond, &[Reg8::A], nu, &[])?;
+                        if c != Reg8::A {
+                            state.vacate8(Reg8::A)?;
+                            state.ops.push(Sm83Op::LdR8R8(Reg8::A, c));
+                        }
+                        state.ops.push(Sm83Op::OrR8(Reg8::A));
+                    } else {
+                        let p = state.ensure_in_reg16(*cond, &[Reg16::BC, Reg16::DE], nu, &[])?;
+                        state.ops.push(Sm83Op::LdR8R8(Reg8::A, p.lo()));
+                        state.ops.push(Sm83Op::OrR8(p.hi()));
+                    }
                     state.ops.push(Sm83Op::JpNz(label(*then_bb)));
                     if *else_bb != b_idx + 1 {
                         state.ops.push(Sm83Op::Jp(label(*else_bb)));

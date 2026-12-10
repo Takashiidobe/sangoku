@@ -14,6 +14,8 @@ const SM83_RULES: &str = r#"
   (Const i64 i64)
   (Neg Expr)
   (Not Expr)
+  (ZExt Expr)
+  (SExt Expr)
   (Add Expr Expr)
   (Sub Expr Expr)
   (And Expr Expr)
@@ -59,7 +61,8 @@ impl CostModel<usize> for Sm83CostModel {
         let op_cost = match head {
             "Var" => 0,
             "Const" => 1,
-            "Add" | "Sub" | "And" | "Or" | "Xor" | "Shl" | "Shr" | "Neg" | "Not" => 2,
+            "Add" | "Sub" | "And" | "Or" | "Xor" | "Shl" | "Shr" | "Neg" | "Not" | "ZExt"
+            | "SExt" => 2,
             _ => 1,
         };
         children_cost
@@ -119,6 +122,14 @@ fn build_expr(
             Op::Not(src) => {
                 let s = build_expr(*src, defs, memo, inst.kind);
                 e_call("Not", vec![s])
+            }
+            Op::ZExt(src) => {
+                let s = build_expr(*src, defs, memo, IntKind::U8);
+                e_call("ZExt", vec![s])
+            }
+            Op::SExt(src) => {
+                let s = build_expr(*src, defs, memo, IntKind::I8);
+                e_call("SExt", vec![s])
             }
             Op::Add(l, r) => {
                 let le = build_expr(*l, defs, memo, inst.kind);
@@ -204,14 +215,15 @@ fn emit_from_term(
                 });
                 dst
             }
-            "Neg" | "Not" => {
+            "Neg" | "Not" | "ZExt" | "SExt" => {
                 let src = emit_from_term(dag, children[0], next_vreg, insts, emitted, default_kind);
                 let dst = VReg(*next_vreg);
                 *next_vreg += 1;
-                let op = if head == "Neg" {
-                    Op::Neg(src)
-                } else {
-                    Op::Not(src)
+                let op = match head.as_str() {
+                    "Neg" => Op::Neg(src),
+                    "Not" => Op::Not(src),
+                    "ZExt" => Op::ZExt(src),
+                    _ => Op::SExt(src),
                 };
                 insts.push(Inst {
                     dst: Some(dst),

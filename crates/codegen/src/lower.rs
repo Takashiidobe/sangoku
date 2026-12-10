@@ -29,6 +29,14 @@ pub enum MInst {
         src: VReg,
         bits: u8,
     },
+    ZExt {
+        dst: VReg,
+        src: VReg,
+    },
+    SExt {
+        dst: VReg,
+        src: VReg,
+    },
     Add {
         dst: VReg,
         lhs: VReg,
@@ -212,6 +220,18 @@ pub fn lower_func(func: &FuncIr) -> Result<LoweredFunc> {
                             src: *src,
                             bits,
                         });
+                    }
+                }
+                Op::ZExt(src) => {
+                    if let Some(dst) = inst.dst {
+                        vreg_bits.entry(*src).or_insert(8);
+                        insts.push(MInst::ZExt { dst, src: *src });
+                    }
+                }
+                Op::SExt(src) => {
+                    if let Some(dst) = inst.dst {
+                        vreg_bits.entry(*src).or_insert(8);
+                        insts.push(MInst::SExt { dst, src: *src });
                     }
                 }
                 Op::Add(l, r) => {

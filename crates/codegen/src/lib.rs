@@ -167,14 +167,24 @@ fn try_codegen_crate(tcx: TyCtxt<'_>, mir_dump: Option<&Path>) -> Result<Compile
 
     for cgu in tcx.collect_and_partition_mono_items(()).codegen_units {
         let mut funcs = Vec::new();
-        let mut statics = Vec::new();
+        let mut statics: Vec<emit::StaticItem> = Vec::new();
+        let mut const_allocs = std::collections::BTreeMap::new();
+        let cgu_prefix: String = cgu
+            .name()
+            .as_str()
+            .chars()
+            .map(|c| {
+                if c.is_ascii_alphanumeric() || c == '_' {
+                    c
+                } else {
+                    '_'
+                }
+            })
+            .collect();
         for (item, _) in cgu.items_in_deterministic_order(tcx) {
             match item {
                 MonoItem::Fn(instance) => {
-                    if !instance.def_id().is_local() {
-                        continue;
-                    }
-                    let func_ir = ir::lower_mir(tcx, instance)?;
+                    let func_ir = ir::lower_mir(tcx, instance, &cgu_prefix, &mut const_allocs)?;
                     mir_text.push_str(&format!(
                         "// symbol: {}\n{}\n",
                         func_ir.symbol, func_ir.mir_text
@@ -188,13 +198,11 @@ fn try_codegen_crate(tcx: TyCtxt<'_>, mir_dump: Option<&Path>) -> Result<Compile
                     funcs.push(allocated);
                 }
                 MonoItem::Static(def_id) => {
-                    if !def_id.is_local() {
-                        continue;
-                    }
-                    let sym = tcx
-                        .symbol_name(rustc_middle::ty::Instance::mono(tcx, def_id))
-                        .name
-                        .to_string();
+                    let sym = format!(
+                        "__rust_{}",
+                        tcx.symbol_name(rustc_middle::ty::Instance::mono(tcx, def_id))
+                            .name
+                    );
                     let bytes = match tcx.eval_static_initializer(def_id) {
                         Ok(alloc) => alloc
                             .inner()
@@ -202,11 +210,16 @@ fn try_codegen_crate(tcx: TyCtxt<'_>, mir_dump: Option<&Path>) -> Result<Compile
                             .to_vec(),
                         Err(_) => Vec::new(),
                     };
-                    statics.push((sym, bytes));
+                    statics.push(emit::StaticItem {
+                        sym,
+                        bytes,
+                        relocs: Vec::new(),
+                    });
                 }
                 MonoItem::GlobalAsm(_) => {}
             }
         }
+        statics.extend(const_allocs.into_values());
 
         let name = cgu.name().to_string();
         let object = if want_obj {
