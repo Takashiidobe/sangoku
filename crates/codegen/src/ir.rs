@@ -7,7 +7,8 @@ use rustc_middle::mir::{
 };
 use rustc_middle::ty::layout::LayoutCx;
 use rustc_middle::ty::{
-    EarlyBinder, FloatTy, Instance, IntTy, Ty, TyCtxt, TyKind, TypeFoldable, TypingEnv, UintTy,
+    EarlyBinder, FloatTy, Instance, IntTy, PolyExistentialTraitRef, Ty, TyCtxt, TyKind,
+    TypeFoldable, TypingEnv, UintTy,
 };
 use rustc_span::Span;
 
@@ -1040,6 +1041,38 @@ impl<'a, 'tcx> MirLowerer<'a, 'tcx> {
                 Ok((dst, IntKind::BOOL))
             }
         }
+    }
+
+    fn store_vtable(
+        &mut self,
+        (source, principal): (Ty<'tcx>, Option<PolyExistentialTraitRef<'tcx>>),
+        (addr, offset): (VReg, i16),
+        insts: &mut Vec<Inst>,
+    ) -> Result<()> {
+        let principal = principal.map(|p| {
+            self.tcx
+                .normalize_erasing_late_bound_regions(TypingEnv::fully_monomorphized(), p)
+        });
+        let alloc_id = self.tcx.vtable_allocation((source, principal));
+        let sym = self.alloc_sym(alloc_id)?;
+        let sym_idx = self.intern_sym(sym);
+        let vtable = self.fresh_vreg();
+        insts.push(Inst {
+            dst: Some(vtable),
+            kind: IntKind::U16,
+            op: Op::SymAddr { sym_idx },
+        });
+        insts.push(Inst {
+            dst: None,
+            kind: IntKind::U16,
+            op: Op::Store {
+                addr,
+                offset,
+                val: vtable,
+                bits: 16,
+            },
+        });
+        Ok(())
     }
 
     fn lower_mul_overflow(
@@ -2201,7 +2234,18 @@ pub fn lower_mir<'tcx>(
                                                     bits: sk.bits,
                                                 },
                                             });
-                                            // If unsizing &[T; N] / &Array -> &[T], store array length in meta word.
+                                            if size >= 4
+                                                && let Some(source) = op_ty.builtin_deref(true)
+                                                && let Some(target) = place_ty.builtin_deref(true)
+                                                && let TyKind::Dynamic(data, _) = target.kind()
+                                                && !matches!(source.kind(), TyKind::Dynamic(..))
+                                            {
+                                                lowerer.store_vtable(
+                                                    (source, data.principal()),
+                                                    (dst_addr, dst_off + 2),
+                                                    &mut insts,
+                                                )?;
+                                            }
                                             if size >= 4
                                                 && let Some(pointee) = op_ty.builtin_deref(true)
                                                 && let TyKind::Array(_, len_const) = pointee.kind()
@@ -3144,21 +3188,42 @@ pub fn lower_mir<'tcx>(
                             let (addr, _) =
                                 lowerer.lower_operand(&args[0].node, &mut insts, span)?;
                             let dest_ty = lowerer.mono(destination.ty(body, tcx).ty);
-                            if let LocalKind::Scalar(dest_kind) = classify_type(tcx, dest_ty, span)?
-                            {
-                                let dst =
-                                    lowerer.target_vreg_for_local(destination.local, dest_kind);
-                                insts.push(Inst {
-                                    dst: Some(dst),
-                                    kind: dest_kind,
-                                    op: Op::Load { addr, offset: 0 },
-                                });
-                                lowerer.finish_store_local(
-                                    destination.local,
-                                    dst,
-                                    dest_kind,
-                                    &mut insts,
-                                );
+                            match classify_type(tcx, dest_ty, span)? {
+                                LocalKind::Zst => {}
+                                LocalKind::Scalar(dest_kind) => {
+                                    let dst =
+                                        lowerer.target_vreg_for_local(destination.local, dest_kind);
+                                    insts.push(Inst {
+                                        dst: Some(dst),
+                                        kind: dest_kind,
+                                        op: Op::Load { addr, offset: 0 },
+                                    });
+                                    lowerer.finish_store_local(
+                                        destination.local,
+                                        dst,
+                                        dest_kind,
+                                        &mut insts,
+                                    );
+                                }
+                                LocalKind::Stack(size) => {
+                                    let slot =
+                                        lowerer.alloc_local_stack(destination.local, span)?;
+                                    let dst_ptr = lowerer.fresh_vreg();
+                                    insts.push(Inst {
+                                        dst: Some(dst_ptr),
+                                        kind: IntKind::U16,
+                                        op: Op::StackAddr { offset: slot },
+                                    });
+                                    insts.push(Inst {
+                                        dst: None,
+                                        kind: IntKind::U16,
+                                        op: Op::MemCopy {
+                                            dst: dst_ptr,
+                                            src: addr,
+                                            size,
+                                        },
+                                    });
+                                }
                             }
                             handled_intrinsic = true;
                         }

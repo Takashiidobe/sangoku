@@ -425,18 +425,7 @@ fn emit_op(out: &mut String, op: &Sm83Op, cmp_id: &mut usize) {
             let _ = writeln!(out, "    call {sym}");
         }
         Sm83Op::CallHl => {
-            let id = *cmp_id;
-            *cmp_id += 1;
-            let _ = writeln!(out, "    push de");
-            let _ = writeln!(out, "    ld de, .call_ret_{id}");
-            let _ = writeln!(out, "    push de");
-            let _ = writeln!(out, "    pop de");
-            let _ = writeln!(out, "    ; indirect call via hl");
-            let _ = writeln!(out, "    ld de, .call_ret_{id}");
-            let _ = writeln!(out, "    push de");
-            let _ = writeln!(out, "    jp hl");
-            let _ = writeln!(out, ".call_ret_{id}:");
-            let _ = writeln!(out, "    pop de");
+            let _ = writeln!(out, "    call __gbc_call_hl");
         }
         Sm83Op::Jp(lbl) => {
             let _ = writeln!(out, "    jp {lbl}");

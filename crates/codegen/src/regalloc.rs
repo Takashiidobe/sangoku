@@ -1429,19 +1429,7 @@ fn emit_call(
 
     let mut placed8: Vec<Reg8> = Vec::new();
     let mut placed16: Vec<Reg16> = Vec::new();
-    if let Some(fp_vreg) = fn_ptr {
-        // Load fn_ptr into HL before reg_args so load_slot_into16(_, HL) can freely use A.
-        let fp = state.ensure_in_reg16(fp_vreg, &[Reg16::HL], nu, &[])?;
-        if fp != Reg16::HL {
-            state.vacate16(Reg16::HL)?;
-            state.ops.push(Sm83Op::LdR8R8(Reg8::L, fp.lo()));
-            state.ops.push(Sm83Op::LdR8R8(Reg8::H, fp.hi()));
-            state.set16(Reg16::HL, fp_vreg);
-        }
-        placed8.push(Reg8::H);
-        placed8.push(Reg8::L);
-        placed16.push(Reg16::HL);
-    }
+    let fn_ptr_slot = fn_ptr.map(|v| state.spill_reg_to_slot(v)).transpose()?;
 
     for &(arg, bits, r8, r16) in &reg_args {
         if bits <= 8 {
@@ -1493,6 +1481,10 @@ fn emit_call(
             placed8.push(target.lo());
             placed8.push(target.hi());
         }
+    }
+
+    if let Some(slot) = fn_ptr_slot {
+        state.load_slot_into16(slot, Reg16::HL);
     }
 
     state.occupant = [None; 7];
