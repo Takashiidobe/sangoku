@@ -1,0 +1,18 @@
+[package]
+name = "rustc_codegen_sm83"
+version = "0.1.0"
+edition = "2024"
+
+[lib]
+crate-type = ["dylib"]
+test = false
+doctest = false
+
+[dependencies]
+egglog = "3.0.0"
+miette = "7.6.0"
+sangoku-object = { path = "../object" }
+thiserror = "2.0.21"
+
+[package.metadata.rust-analyzer]
+rustc_private = true

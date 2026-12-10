@@ -6,11 +6,9 @@ autoexamples = false
 default-run = "sangoku"
 
 [workspace]
-members = ["crates/object", "tests/support", "tools/lower", "runtime/console", "runtime/audio", "runtime/vec"]
+members = ["crates/codegen", "crates/object", "tests/support", "runtime/console", "runtime/audio", "runtime/vec"]
 exclude = [
   "third_party/rust",
-  "third_party/wasmtime",
-  "third_party/rustc_codegen_cranelift",
 ]
 resolver = "3"
 

@@ -1,0 +1,2305 @@
+use std::collections::HashMap;
+
+use rustc_middle::mir::{
+    AggregateKind, BasicBlock, BinOp, Body, CastKind, Const, ConstValue, Local,
+    NonDivergingIntrinsic, Operand, Place, ProjectionElem, Rvalue, StatementKind, TerminatorKind,
+    UnOp,
+};
+use rustc_middle::ty::layout::LayoutCx;
+use rustc_middle::ty::{
+    EarlyBinder, FloatTy, Instance, IntTy, Ty, TyCtxt, TyKind, TypeFoldable, TypingEnv, UintTy,
+};
+use rustc_span::Span;
+
+use crate::error::{CodegenError, Result};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct VReg(pub u32);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct IntKind {
+    pub bits: u8,
+    pub signed: bool,
+    pub is_bool: bool,
+}
+
+impl IntKind {
+    pub const BOOL: Self = Self {
+        bits: 8,
+        signed: false,
+        is_bool: true,
+    };
+    pub const U8: Self = Self {
+        bits: 8,
+        signed: false,
+        is_bool: false,
+    };
+    pub const I8: Self = Self {
+        bits: 8,
+        signed: true,
+        is_bool: false,
+    };
+    pub const U16: Self = Self {
+        bits: 16,
+        signed: false,
+        is_bool: false,
+    };
+    pub const I16: Self = Self {
+        bits: 16,
+        signed: true,
+        is_bool: false,
+    };
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CmpCond {
+    Eq,
+    Ne,
+    Lt,
+    Le,
+    Gt,
+    Ge,
+}
+
+#[derive(Clone, Debug)]
+pub enum Op {
+    Arg {
+        index: usize,
+    },
+    Const(u16),
+    Copy(VReg),
+    Neg(VReg),
+    Not(VReg),
+    Add(VReg, VReg),
+    Sub(VReg, VReg),
+    And(VReg, VReg),
+    Or(VReg, VReg),
+    Xor(VReg, VReg),
+    Shl {
+        lhs: VReg,
+        rhs: VReg,
+    },
+    Shr {
+        lhs: VReg,
+        rhs: VReg,
+        signed: bool,
+    },
+    Cmp {
+        cond: CmpCond,
+        signed: bool,
+        lhs: VReg,
+        rhs: VReg,
+    },
+    Load {
+        addr: VReg,
+        offset: i16,
+    },
+    Store {
+        addr: VReg,
+        offset: i16,
+        val: VReg,
+        bits: u8,
+    },
+    StackAddr {
+        offset: u16,
+    },
+    SymAddr {
+        sym_idx: usize,
+    },
+    MemCopy {
+        dst: VReg,
+        src: VReg,
+        size: u16,
+    },
+    Call {
+        sym_idx: usize,
+        args: Vec<(VReg, IntKind)>,
+        has_ret: bool,
+    },
+    CallIndirect {
+        fn_ptr: VReg,
+        args: Vec<(VReg, IntKind)>,
+        has_ret: bool,
+    },
+}
+
+#[derive(Clone, Debug)]
+pub struct Inst {
+    pub dst: Option<VReg>,
+    pub kind: IntKind,
+    pub op: Op,
+}
+
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
+pub struct BlockId(pub u32);
+
+#[derive(Clone, Debug)]
+pub enum Terminator {
+    Goto {
+        target: BlockId,
+        args: Vec<VReg>,
+    },
+    Branch {
+        cond: VReg,
+        then_bb: BlockId,
+        then_args: Vec<VReg>,
+        else_bb: BlockId,
+        else_args: Vec<VReg>,
+    },
+    Return {
+        ret: Option<VReg>,
+    },
+}
+
+#[derive(Clone, Debug)]
+pub struct Block {
+    pub id: BlockId,
+    pub params: Vec<(VReg, IntKind)>,
+    pub insts: Vec<Inst>,
+    pub term: Terminator,
+}
+
+#[derive(Clone, Debug)]
+pub struct FuncIr {
+    pub symbol: String,
+    pub mir_text: String,
+    pub blocks: Vec<Block>,
+    pub next_vreg: u32,
+    pub call_syms: Vec<String>,
+    pub ret_kind: Option<IntKind>,
+    pub local_stack_bytes: u16,
+}
+
+impl FuncIr {
+    pub fn is_single_block(&self) -> bool {
+        self.blocks.len() == 1
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+enum LocalKind {
+    Zst,
+    Scalar(IntKind),
+    Stack(u16),
+}
+
+fn wide_type_tag(ty: Ty<'_>) -> Option<(&'static str, u16)> {
+    match ty.kind() {
+        TyKind::Int(IntTy::I32) => Some(("i32", 4)),
+        TyKind::Uint(UintTy::U32) | TyKind::Char => Some(("u32", 4)),
+        TyKind::Int(IntTy::I64) => Some(("i64", 8)),
+        TyKind::Uint(UintTy::U64) => Some(("u64", 8)),
+        TyKind::Int(IntTy::I128) => Some(("i128", 16)),
+        TyKind::Uint(UintTy::U128) => Some(("u128", 16)),
+        TyKind::Float(FloatTy::F16) => Some(("f16", 2)),
+        TyKind::Float(FloatTy::F32) => Some(("f32", 4)),
+        TyKind::Float(FloatTy::F64) => Some(("f64", 8)),
+        TyKind::Float(FloatTy::F128) => Some(("f128", 16)),
+        _ => None,
+    }
+}
+
+fn try_int_kind_of<'tcx>(tcx: TyCtxt<'tcx>, ty: Ty<'tcx>) -> Option<IntKind> {
+    match ty.kind() {
+        TyKind::Bool => Some(IntKind::BOOL),
+        TyKind::Int(IntTy::I8) => Some(IntKind::I8),
+        TyKind::Int(IntTy::I16) | TyKind::Int(IntTy::Isize) => Some(IntKind::I16),
+        TyKind::Uint(UintTy::U8) => Some(IntKind::U8),
+        TyKind::Uint(UintTy::U16) | TyKind::Uint(UintTy::Usize) | TyKind::FnPtr(..) => {
+            Some(IntKind::U16)
+        }
+        TyKind::RawPtr(pointee, _) | TyKind::Ref(_, pointee, _) => {
+            let layout = tcx
+                .layout_of(
+                    rustc_middle::ty::TypingEnv::fully_monomorphized().as_query_input(*pointee),
+                )
+                .ok()?;
+            layout.is_sized().then_some(IntKind::U16)
+        }
+        _ => None,
+    }
+}
+
+fn classify_type<'tcx>(tcx: TyCtxt<'tcx>, ty: Ty<'tcx>, span: Span) -> Result<LocalKind> {
+    if let Some(kind) = try_int_kind_of(tcx, ty) {
+        return Ok(LocalKind::Scalar(kind));
+    }
+    let layout = tcx
+        .layout_of(rustc_middle::ty::TypingEnv::fully_monomorphized().as_query_input(ty))
+        .map_err(|_| CodegenError::UnsupportedType {
+            span,
+            ty: ty.to_string(),
+        })?;
+    if layout.is_zst() {
+        Ok(LocalKind::Zst)
+    } else {
+        Ok(LocalKind::Stack(layout.size.bytes() as u16))
+    }
+}
+
+fn int_kind_of<'tcx>(tcx: TyCtxt<'tcx>, ty: Ty<'tcx>, span: Span) -> Result<Option<IntKind>> {
+    match classify_type(tcx, ty, span)? {
+        LocalKind::Zst => Ok(None),
+        LocalKind::Scalar(k) => Ok(Some(k)),
+        LocalKind::Stack(_) => Err(CodegenError::UnsupportedType {
+            span,
+            ty: ty.to_string(),
+        }),
+    }
+}
+
+struct MirLowerer<'a, 'tcx> {
+    tcx: TyCtxt<'tcx>,
+    instance: Instance<'tcx>,
+    body: &'a Body<'tcx>,
+    next_vreg: u32,
+    locals: HashMap<Local, (Option<VReg>, Option<IntKind>)>,
+    local_stack_slots: HashMap<Local, u16>,
+    local_stack_bytes: u16,
+    call_syms: Vec<String>,
+    blocks: Vec<Block>,
+    bb_map: HashMap<BasicBlock, BlockId>,
+}
+
+impl<'a, 'tcx> MirLowerer<'a, 'tcx> {
+    fn new(tcx: TyCtxt<'tcx>, instance: Instance<'tcx>, body: &'a Body<'tcx>) -> Self {
+        Self {
+            tcx,
+            instance,
+            body,
+            next_vreg: 0,
+            locals: HashMap::new(),
+            local_stack_slots: HashMap::new(),
+            local_stack_bytes: 0,
+            call_syms: Vec::new(),
+            blocks: Vec::new(),
+            bb_map: HashMap::new(),
+        }
+    }
+
+    fn mono<T: TypeFoldable<TyCtxt<'tcx>>>(&self, val: T) -> T {
+        self.tcx.instantiate_and_normalize_erasing_regions(
+            self.instance.args,
+            TypingEnv::fully_monomorphized(),
+            EarlyBinder::bind(self.tcx, val),
+        )
+    }
+
+    fn fresh_vreg(&mut self) -> VReg {
+        let v = VReg(self.next_vreg);
+        self.next_vreg += 1;
+        v
+    }
+
+    fn lower_const_bytes(
+        &mut self,
+        c: &Const<'tcx>,
+        dst_addr: VReg,
+        dst_off: i16,
+        size: u16,
+        insts: &mut Vec<Inst>,
+        span: Span,
+    ) -> Result<()> {
+        let mc = self.mono(*c);
+        let cv = mc
+            .eval(self.tcx, TypingEnv::fully_monomorphized(), span)
+            .map_err(|_| CodegenError::ConstEval { span })?;
+        match cv {
+            ConstValue::ZeroSized => Ok(()),
+            ConstValue::Scalar(scalar) => {
+                let bits = match scalar {
+                    rustc_middle::mir::interpret::Scalar::Int(int) => int.to_bits(int.size()),
+                    rustc_middle::mir::interpret::Scalar::Ptr(ptr, _) => {
+                        u128::from(ptr.into_raw_parts().1.bytes())
+                    }
+                };
+                let bytes = bits.to_le_bytes();
+                for i in 0..usize::from(size).min(bytes.len()) {
+                    let v = self.fresh_vreg();
+                    insts.push(Inst {
+                        dst: Some(v),
+                        kind: IntKind::U8,
+                        op: Op::Const(u16::from(bytes[i])),
+                    });
+                    insts.push(Inst {
+                        dst: None,
+                        kind: IntKind::U8,
+                        op: Op::Store {
+                            addr: dst_addr,
+                            offset: dst_off + i as i16,
+                            val: v,
+                            bits: 8,
+                        },
+                    });
+                }
+                Ok(())
+            }
+            ConstValue::Indirect { alloc_id, offset } => {
+                let alloc = self.tcx.global_alloc(alloc_id).unwrap_memory();
+                let start = offset.bytes() as usize;
+                let bytes = alloc
+                    .inner()
+                    .inspect_with_uninit_and_ptr_outside_interpreter(
+                        start..start + usize::from(size),
+                    );
+                for (i, &b) in bytes.iter().enumerate() {
+                    let v = self.fresh_vreg();
+                    insts.push(Inst {
+                        dst: Some(v),
+                        kind: IntKind::U8,
+                        op: Op::Const(u16::from(b)),
+                    });
+                    insts.push(Inst {
+                        dst: None,
+                        kind: IntKind::U8,
+                        op: Op::Store {
+                            addr: dst_addr,
+                            offset: dst_off + i as i16,
+                            val: v,
+                            bits: 8,
+                        },
+                    });
+                }
+                Ok(())
+            }
+            ConstValue::Slice { alloc_id, meta } => {
+                let _ = alloc_id;
+                let meta_v = self.fresh_vreg();
+                insts.push(Inst {
+                    dst: Some(meta_v),
+                    kind: IntKind::U16,
+                    op: Op::Const(meta as u16),
+                });
+                if size >= 4 {
+                    insts.push(Inst {
+                        dst: None,
+                        kind: IntKind::U16,
+                        op: Op::Store {
+                            addr: dst_addr,
+                            offset: dst_off + 2,
+                            val: meta_v,
+                            bits: 16,
+                        },
+                    });
+                }
+                Ok(())
+            }
+        }
+    }
+
+    fn block_id(&mut self, bb: BasicBlock) -> BlockId {
+        if let Some(&id) = self.bb_map.get(&bb) {
+            return id;
+        }
+        let id = BlockId(self.bb_map.len() as u32);
+        self.bb_map.insert(bb, id);
+        id
+    }
+
+    fn intern_sym(&mut self, sym: String) -> usize {
+        if let Some(idx) = self.call_syms.iter().position(|s| s == &sym) {
+            return idx;
+        }
+        self.call_syms.push(sym);
+        self.call_syms.len() - 1
+    }
+
+    fn alloc_temp_stack(&mut self, size: u16, span: Span) -> Result<u16> {
+        let off = self.local_stack_bytes;
+        self.local_stack_bytes = self
+            .local_stack_bytes
+            .checked_add(size.max(1))
+            .ok_or(CodegenError::UnsupportedStatement { span })?;
+        Ok(off)
+    }
+
+    fn lower_stack_operand_ptr(
+        &mut self,
+        op: &Operand<'tcx>,
+        size: u16,
+        insts: &mut Vec<Inst>,
+        span: Span,
+    ) -> Result<VReg> {
+        match op {
+            Operand::Copy(place) | Operand::Move(place) => {
+                let (addr, off) = self.lower_place_addr(place, insts, span)?;
+                if off == 0 {
+                    Ok(addr)
+                } else {
+                    let o = self.fresh_vreg();
+                    insts.push(Inst {
+                        dst: Some(o),
+                        kind: IntKind::U16,
+                        op: Op::Const(off as u16),
+                    });
+                    let p = self.fresh_vreg();
+                    insts.push(Inst {
+                        dst: Some(p),
+                        kind: IntKind::U16,
+                        op: Op::Add(addr, o),
+                    });
+                    Ok(p)
+                }
+            }
+            Operand::Constant(c) => {
+                let slot = self.alloc_temp_stack(size, span)?;
+                let addr = self.fresh_vreg();
+                insts.push(Inst {
+                    dst: Some(addr),
+                    kind: IntKind::U16,
+                    op: Op::StackAddr { offset: slot },
+                });
+                self.lower_const_bytes(&c.const_, addr, 0, size, insts, span)?;
+                Ok(addr)
+            }
+            Operand::RuntimeChecks(_) => {
+                let slot = self.alloc_temp_stack(size, span)?;
+                let addr = self.fresh_vreg();
+                insts.push(Inst {
+                    dst: Some(addr),
+                    kind: IntKind::U16,
+                    op: Op::StackAddr { offset: slot },
+                });
+                Ok(addr)
+            }
+        }
+    }
+
+    fn alloc_local_stack(&mut self, local: Local, span: Span) -> Result<u16> {
+        if let Some(&off) = self.local_stack_slots.get(&local) {
+            return Ok(off);
+        }
+        let ty = self.mono(self.body.local_decls[local].ty);
+        let layout = self
+            .tcx
+            .layout_of(rustc_middle::ty::TypingEnv::fully_monomorphized().as_query_input(ty))
+            .map_err(|_| CodegenError::UnsupportedType {
+                span,
+                ty: ty.to_string(),
+            })?;
+        let size = layout.size.bytes().max(1) as u16;
+        let off = self.local_stack_bytes;
+        self.local_stack_bytes = self
+            .local_stack_bytes
+            .checked_add(size)
+            .ok_or(CodegenError::UnsupportedStatement { span })?;
+        self.local_stack_slots.insert(local, off);
+        Ok(off)
+    }
+
+    fn lower_place_addr(
+        &mut self,
+        place: &Place<'tcx>,
+        insts: &mut Vec<Inst>,
+        span: Span,
+    ) -> Result<(VReg, i16)> {
+        let mut proj_iter = place.projection.iter().peekable();
+        let (mut base, mut offset, mut cur_ty) = match proj_iter.peek() {
+            Some(ProjectionElem::Deref) => {
+                proj_iter.next();
+                let ptr = if let Some(&(Some(vreg), _)) = self.locals.get(&place.local) {
+                    vreg
+                } else {
+                    let slot_off = self.alloc_local_stack(place.local, span)?;
+                    let slot_addr = self.fresh_vreg();
+                    insts.push(Inst {
+                        dst: Some(slot_addr),
+                        kind: IntKind::U16,
+                        op: Op::StackAddr { offset: slot_off },
+                    });
+                    let loaded_ptr = self.fresh_vreg();
+                    insts.push(Inst {
+                        dst: Some(loaded_ptr),
+                        kind: IntKind::U16,
+                        op: Op::Load {
+                            addr: slot_addr,
+                            offset: 0,
+                        },
+                    });
+                    loaded_ptr
+                };
+                let deref_ty = self
+                    .mono(self.body.local_decls[place.local].ty)
+                    .builtin_deref(true)
+                    .ok_or_else(|| CodegenError::UnsupportedPlaceProjection {
+                        span,
+                        detail: "Deref0".to_string(),
+                    })?;
+                (ptr, 0i16, deref_ty)
+            }
+            _ => {
+                let slot_off = self.alloc_local_stack(place.local, span)?;
+                let addr = self.fresh_vreg();
+                insts.push(Inst {
+                    dst: Some(addr),
+                    kind: IntKind::U16,
+                    op: Op::StackAddr { offset: slot_off },
+                });
+                let base_ty = self.mono(self.body.local_decls[place.local].ty);
+                (addr, 0i16, base_ty)
+            }
+        };
+
+        let mut cur_variant = None;
+        for elem in proj_iter {
+            match elem {
+                ProjectionElem::Field(field, field_ty) => {
+                    let layout = self
+                        .tcx
+                        .layout_of(TypingEnv::fully_monomorphized().as_query_input(cur_ty))
+                        .map_err(|_| CodegenError::UnsupportedPlaceProjection {
+                            span,
+                            detail: format!("Field layout {cur_ty}"),
+                        })?;
+                    let active = if let Some(v) = cur_variant.take() {
+                        let cx = LayoutCx::new(self.tcx, TypingEnv::fully_monomorphized());
+                        layout.for_variant(&cx, v)
+                    } else {
+                        layout
+                    };
+                    offset += active.fields.offset(field.as_usize()).bytes() as i16;
+                    cur_ty = self.mono(field_ty);
+                }
+                ProjectionElem::Downcast(_, variant_idx) => {
+                    cur_variant = Some(variant_idx);
+                }
+                ProjectionElem::OpaqueCast(cast_ty) => {
+                    cur_ty = self.mono(cast_ty);
+                }
+                ProjectionElem::ConstantIndex {
+                    offset: idx,
+                    min_length,
+                    from_end,
+                } => {
+                    let elem_ty = cur_ty.builtin_index().ok_or_else(|| {
+                        CodegenError::UnsupportedPlaceProjection {
+                            span,
+                            detail: format!("ConstIdx elem {cur_ty}"),
+                        }
+                    })?;
+                    let elem_layout = self
+                        .tcx
+                        .layout_of(TypingEnv::fully_monomorphized().as_query_input(elem_ty))
+                        .map_err(|_| CodegenError::UnsupportedPlaceProjection {
+                            span,
+                            detail: format!("ConstIdx layout {elem_ty}"),
+                        })?;
+                    let real_idx = if from_end {
+                        min_length.saturating_sub(idx)
+                    } else {
+                        idx
+                    };
+                    offset += (real_idx as u16 * elem_layout.size.bytes() as u16) as i16;
+                    cur_ty = elem_ty;
+                }
+                ProjectionElem::Subslice { from, .. } => {
+                    let elem_ty = cur_ty.builtin_index().ok_or_else(|| {
+                        CodegenError::UnsupportedPlaceProjection {
+                            span,
+                            detail: format!("Subslice elem {cur_ty}"),
+                        }
+                    })?;
+                    let elem_layout = self
+                        .tcx
+                        .layout_of(TypingEnv::fully_monomorphized().as_query_input(elem_ty))
+                        .map_err(|_| CodegenError::UnsupportedPlaceProjection {
+                            span,
+                            detail: format!("Subslice layout {elem_ty}"),
+                        })?;
+                    offset += (from as u16 * elem_layout.size.bytes() as u16) as i16;
+                }
+                ProjectionElem::Index(idx_local) => {
+                    let elem_ty = cur_ty.builtin_index().ok_or_else(|| {
+                        CodegenError::UnsupportedPlaceProjection {
+                            span,
+                            detail: format!("Index elem {cur_ty}"),
+                        }
+                    })?;
+                    let elem_layout = self
+                        .tcx
+                        .layout_of(TypingEnv::fully_monomorphized().as_query_input(elem_ty))
+                        .map_err(|_| CodegenError::UnsupportedPlaceProjection {
+                            span,
+                            detail: format!("Index layout {elem_ty}"),
+                        })?;
+                    let idx_vreg = if let Some(&(Some(v), _)) = self.locals.get(&idx_local) {
+                        v
+                    } else if let Some(&slot_off) = self.local_stack_slots.get(&idx_local) {
+                        let slot_addr = self.fresh_vreg();
+                        insts.push(Inst {
+                            dst: Some(slot_addr),
+                            kind: IntKind::U16,
+                            op: Op::StackAddr { offset: slot_off },
+                        });
+                        let loaded_idx = self.fresh_vreg();
+                        insts.push(Inst {
+                            dst: Some(loaded_idx),
+                            kind: IntKind::U16,
+                            op: Op::Load {
+                                addr: slot_addr,
+                                offset: 0,
+                            },
+                        });
+                        loaded_idx
+                    } else {
+                        return Err(CodegenError::UnsupportedPlaceProjection {
+                            span,
+                            detail: format!("Index local {idx_local:?} missing"),
+                        });
+                    };
+                    let elem_sz = elem_layout.size.bytes() as u16;
+                    let byte_off = if elem_sz == 1 {
+                        idx_vreg
+                    } else {
+                        let sz = self.fresh_vreg();
+                        insts.push(Inst {
+                            dst: Some(sz),
+                            kind: IntKind::U16,
+                            op: Op::Const(elem_sz),
+                        });
+                        let sym_idx = self.intern_sym("__sm83_mul16".to_string());
+                        let prod = self.fresh_vreg();
+                        insts.push(Inst {
+                            dst: Some(prod),
+                            kind: IntKind::U16,
+                            op: Op::Call {
+                                sym_idx,
+                                args: vec![(idx_vreg, IntKind::U16), (sz, IntKind::U16)],
+                                has_ret: true,
+                            },
+                        });
+                        prod
+                    };
+                    let sum = self.fresh_vreg();
+                    insts.push(Inst {
+                        dst: Some(sum),
+                        kind: IntKind::U16,
+                        op: Op::Add(base, byte_off),
+                    });
+                    base = sum;
+                    cur_ty = elem_ty;
+                }
+                ProjectionElem::Deref => {
+                    let next_ptr = self.fresh_vreg();
+                    insts.push(Inst {
+                        dst: Some(next_ptr),
+                        kind: IntKind::U16,
+                        op: Op::Load { addr: base, offset },
+                    });
+                    base = next_ptr;
+                    offset = 0;
+                    cur_ty = cur_ty.builtin_deref(true).ok_or_else(|| {
+                        CodegenError::UnsupportedPlaceProjection {
+                            span,
+                            detail: format!("DerefN {cur_ty}"),
+                        }
+                    })?;
+                }
+                other => {
+                    return Err(CodegenError::UnsupportedPlaceProjection {
+                        span,
+                        detail: format!("Other({other:?})"),
+                    });
+                }
+            }
+        }
+
+        Ok((base, offset))
+    }
+
+    fn lower_place_read(
+        &mut self,
+        place: &Place<'tcx>,
+        insts: &mut Vec<Inst>,
+        span: Span,
+    ) -> Result<(VReg, IntKind)> {
+        if place.projection.is_empty()
+            && !self.local_stack_slots.contains_key(&place.local)
+            && let Some(&(Some(vreg), Some(kind))) = self.locals.get(&place.local)
+        {
+            return Ok((vreg, kind));
+        }
+        let place_ty = self.mono(place.ty(&self.body.local_decls, self.tcx).ty);
+        let kind = int_kind_of(self.tcx, place_ty, span)?.ok_or(CodegenError::UnsupportedType {
+            span,
+            ty: place_ty.to_string(),
+        })?;
+        let (addr, offset) = self.lower_place_addr(place, insts, span)?;
+        let dst = self.fresh_vreg();
+        insts.push(Inst {
+            dst: Some(dst),
+            kind,
+            op: Op::Load { addr, offset },
+        });
+        Ok((dst, kind))
+    }
+
+    fn lower_operand(
+        &mut self,
+        op: &Operand<'tcx>,
+        insts: &mut Vec<Inst>,
+        span: Span,
+    ) -> Result<(VReg, IntKind)> {
+        match op {
+            Operand::Copy(place) | Operand::Move(place) => {
+                self.lower_place_read(place, insts, span)
+            }
+            Operand::Constant(c) => {
+                let c_ty = self.mono(c.const_.ty());
+                let kind =
+                    int_kind_of(self.tcx, c_ty, span)?.ok_or(CodegenError::UnsupportedType {
+                        span,
+                        ty: c_ty.to_string(),
+                    })?;
+                let mc = self.mono(c.const_);
+                let val = eval_const(&mc, self.tcx, span)?;
+                let dst = self.fresh_vreg();
+                insts.push(Inst {
+                    dst: Some(dst),
+                    kind,
+                    op: Op::Const(val),
+                });
+                Ok((dst, kind))
+            }
+            Operand::RuntimeChecks(_) => {
+                let dst = self.fresh_vreg();
+                insts.push(Inst {
+                    dst: Some(dst),
+                    kind: IntKind::BOOL,
+                    op: Op::Const(0),
+                });
+                Ok((dst, IntKind::BOOL))
+            }
+        }
+    }
+
+    fn lower_discriminant(
+        &mut self,
+        place: &Place<'tcx>,
+        insts: &mut Vec<Inst>,
+        span: Span,
+    ) -> Result<(Option<VReg>, Option<IntKind>)> {
+        let place_ty = self.mono(place.ty(&self.body.local_decls, self.tcx).ty);
+        let discr_ty = place_ty.discriminant_ty(self.tcx);
+        let discr_kind = try_int_kind_of(self.tcx, discr_ty).unwrap_or(IntKind::U8);
+        match classify_type(self.tcx, place_ty, span)? {
+            LocalKind::Zst => {
+                let dst = self.fresh_vreg();
+                insts.push(Inst {
+                    dst: Some(dst),
+                    kind: discr_kind,
+                    op: Op::Const(0),
+                });
+                Ok((Some(dst), Some(discr_kind)))
+            }
+            LocalKind::Scalar(_) => {
+                let (v, _) = self.lower_place_read(place, insts, span)?;
+                Ok((Some(v), Some(discr_kind)))
+            }
+            LocalKind::Stack(_) => {
+                let layout = self
+                    .tcx
+                    .layout_of(TypingEnv::fully_monomorphized().as_query_input(place_ty))
+                    .map_err(|_| CodegenError::UnsupportedType {
+                        span,
+                        ty: place_ty.to_string(),
+                    })?;
+                let (addr, off) = self.lower_place_addr(place, insts, span)?;
+                let dst = self.fresh_vreg();
+                match &layout.variants {
+                    rustc_abi::Variants::Empty | rustc_abi::Variants::Single { .. } => {
+                        let idx = match layout.variants {
+                            rustc_abi::Variants::Single { index } => index.as_u32() as u16,
+                            _ => 0,
+                        };
+                        insts.push(Inst {
+                            dst: Some(dst),
+                            kind: discr_kind,
+                            op: Op::Const(idx),
+                        });
+                    }
+                    rustc_abi::Variants::Multiple { tag_field, .. } => {
+                        let tag_off =
+                            off + layout.fields.offset(tag_field.as_usize()).bytes() as i16;
+                        insts.push(Inst {
+                            dst: Some(dst),
+                            kind: discr_kind,
+                            op: Op::Load {
+                                addr,
+                                offset: tag_off,
+                            },
+                        });
+                    }
+                }
+                Ok((Some(dst), Some(discr_kind)))
+            }
+        }
+    }
+
+    fn lower_rvalue(
+        &mut self,
+        rvalue: &Rvalue<'tcx>,
+        insts: &mut Vec<Inst>,
+        span: Span,
+    ) -> Result<(Option<VReg>, Option<IntKind>)> {
+        match rvalue {
+            Rvalue::Use(op, _) => {
+                let (src, kind) = self.lower_operand(op, insts, span)?;
+                let dst = self.fresh_vreg();
+                insts.push(Inst {
+                    dst: Some(dst),
+                    kind,
+                    op: Op::Copy(src),
+                });
+                Ok((Some(dst), Some(kind)))
+            }
+            Rvalue::UnaryOp(unop, op) => match unop {
+                UnOp::Neg | UnOp::Not => {
+                    let (src, kind) = self.lower_operand(op, insts, span)?;
+                    let dst = self.fresh_vreg();
+                    let op = if matches!(unop, UnOp::Neg) {
+                        Op::Neg(src)
+                    } else {
+                        Op::Not(src)
+                    };
+                    insts.push(Inst {
+                        dst: Some(dst),
+                        kind,
+                        op,
+                    });
+                    Ok((Some(dst), Some(kind)))
+                }
+                UnOp::PtrMetadata => {
+                    let (Operand::Copy(place) | Operand::Move(place)) = op else {
+                        return Err(CodegenError::UnsupportedRvalue {
+                            span,
+                            kind: "PtrMetadataConst",
+                        });
+                    };
+                    let (addr, offset) = self.lower_place_addr(place, insts, span)?;
+                    let dst = self.fresh_vreg();
+                    insts.push(Inst {
+                        dst: Some(dst),
+                        kind: IntKind::U16,
+                        op: Op::Load {
+                            addr,
+                            offset: offset + 2,
+                        },
+                    });
+                    Ok((Some(dst), Some(IntKind::U16)))
+                }
+            },
+            Rvalue::CopyForDeref(place) => {
+                let (src, kind) = self.lower_place_read(place, insts, span)?;
+                let dst = self.fresh_vreg();
+                insts.push(Inst {
+                    dst: Some(dst),
+                    kind,
+                    op: Op::Copy(src),
+                });
+                Ok((Some(dst), Some(kind)))
+            }
+            Rvalue::BinaryOp(binop, pair) => {
+                let (lhs, rhs) = &**pair;
+                let lty = self.mono(lhs.ty(&self.body.local_decls, self.tcx));
+                if let Some((tag, lsize)) = wide_type_tag(lty) {
+                    let rty = self.mono(rhs.ty(&self.body.local_decls, self.tcx));
+                    let rsize = wide_type_tag(rty).map(|(_, s)| s).unwrap_or(2);
+                    let lp = self.lower_stack_operand_ptr(lhs, lsize, insts, span)?;
+                    let rp = self.lower_stack_operand_ptr(rhs, rsize, insts, span)?;
+                    let op_name = match binop {
+                        BinOp::Eq => "eq",
+                        BinOp::Ne => "ne",
+                        BinOp::Lt => "lt",
+                        BinOp::Le => "le",
+                        BinOp::Gt => "gt",
+                        BinOp::Ge => "ge",
+                        BinOp::Cmp => "cmp",
+                        _ => {
+                            return Err(CodegenError::UnsupportedRvalue {
+                                span,
+                                kind: "WideBinaryOpToScalar",
+                            });
+                        }
+                    };
+                    let sym_idx = self.intern_sym(format!("__sm83_{op_name}_{tag}"));
+                    let dst = self.fresh_vreg();
+                    let kind = if matches!(binop, BinOp::Cmp) {
+                        IntKind::I8
+                    } else {
+                        IntKind::BOOL
+                    };
+                    insts.push(Inst {
+                        dst: Some(dst),
+                        kind,
+                        op: Op::Call {
+                            sym_idx,
+                            args: vec![(lp, IntKind::U16), (rp, IntKind::U16)],
+                            has_ret: true,
+                        },
+                    });
+                    return Ok((Some(dst), Some(kind)));
+                }
+                let (l, lkind) = self.lower_operand(lhs, insts, span)?;
+                let rty = self.mono(rhs.ty(&self.body.local_decls, self.tcx));
+                let r = if let Some((_, rsize)) = wide_type_tag(rty) {
+                    let rp = self.lower_stack_operand_ptr(rhs, rsize, insts, span)?;
+                    let rv = self.fresh_vreg();
+                    insts.push(Inst {
+                        dst: Some(rv),
+                        kind: IntKind::U8,
+                        op: Op::Load {
+                            addr: rp,
+                            offset: 0,
+                        },
+                    });
+                    rv
+                } else {
+                    self.lower_operand(rhs, insts, span)?.0
+                };
+                let dst = self.fresh_vreg();
+                let (op, out_kind) = match binop {
+                    BinOp::Add | BinOp::AddUnchecked => (Op::Add(l, r), lkind),
+                    BinOp::Sub | BinOp::SubUnchecked => (Op::Sub(l, r), lkind),
+                    BinOp::BitAnd => (Op::And(l, r), lkind),
+                    BinOp::BitOr => (Op::Or(l, r), lkind),
+                    BinOp::BitXor => (Op::Xor(l, r), lkind),
+                    BinOp::Shl | BinOp::ShlUnchecked => (Op::Shl { lhs: l, rhs: r }, lkind),
+                    BinOp::Shr | BinOp::ShrUnchecked => (
+                        Op::Shr {
+                            lhs: l,
+                            rhs: r,
+                            signed: lkind.signed,
+                        },
+                        lkind,
+                    ),
+                    BinOp::Eq => (
+                        Op::Cmp {
+                            cond: CmpCond::Eq,
+                            signed: lkind.signed,
+                            lhs: l,
+                            rhs: r,
+                        },
+                        IntKind::BOOL,
+                    ),
+                    BinOp::Ne => (
+                        Op::Cmp {
+                            cond: CmpCond::Ne,
+                            signed: lkind.signed,
+                            lhs: l,
+                            rhs: r,
+                        },
+                        IntKind::BOOL,
+                    ),
+                    BinOp::Lt => (
+                        Op::Cmp {
+                            cond: CmpCond::Lt,
+                            signed: lkind.signed,
+                            lhs: l,
+                            rhs: r,
+                        },
+                        IntKind::BOOL,
+                    ),
+                    BinOp::Le => (
+                        Op::Cmp {
+                            cond: CmpCond::Le,
+                            signed: lkind.signed,
+                            lhs: l,
+                            rhs: r,
+                        },
+                        IntKind::BOOL,
+                    ),
+                    BinOp::Gt => (
+                        Op::Cmp {
+                            cond: CmpCond::Gt,
+                            signed: lkind.signed,
+                            lhs: l,
+                            rhs: r,
+                        },
+                        IntKind::BOOL,
+                    ),
+                    BinOp::Ge => (
+                        Op::Cmp {
+                            cond: CmpCond::Ge,
+                            signed: lkind.signed,
+                            lhs: l,
+                            rhs: r,
+                        },
+                        IntKind::BOOL,
+                    ),
+                    BinOp::Mul | BinOp::MulUnchecked => {
+                        let sym = if lkind.bits <= 8 {
+                            "__sm83_mul8"
+                        } else {
+                            "__sm83_mul16"
+                        };
+                        let sym_idx = self.intern_sym(sym.to_string());
+                        (
+                            Op::Call {
+                                sym_idx,
+                                args: vec![(l, lkind), (r, lkind)],
+                                has_ret: true,
+                            },
+                            lkind,
+                        )
+                    }
+                    BinOp::Div => {
+                        let sym = match (lkind.bits <= 8, lkind.signed) {
+                            (true, false) => "__sm83_udiv8",
+                            (true, true) => "__sm83_sdiv8",
+                            (false, false) => "__sm83_udiv16",
+                            (false, true) => "__sm83_sdiv16",
+                        };
+                        let sym_idx = self.intern_sym(sym.to_string());
+                        (
+                            Op::Call {
+                                sym_idx,
+                                args: vec![(l, lkind), (r, lkind)],
+                                has_ret: true,
+                            },
+                            lkind,
+                        )
+                    }
+                    BinOp::Rem => {
+                        let sym = match (lkind.bits <= 8, lkind.signed) {
+                            (true, false) => "__sm83_urem8",
+                            (true, true) => "__sm83_srem8",
+                            (false, false) => "__sm83_urem16",
+                            (false, true) => "__sm83_srem16",
+                        };
+                        let sym_idx = self.intern_sym(sym.to_string());
+                        (
+                            Op::Call {
+                                sym_idx,
+                                args: vec![(l, lkind), (r, lkind)],
+                                has_ret: true,
+                            },
+                            lkind,
+                        )
+                    }
+                    BinOp::Offset => {
+                        let ptr_ty = self.mono(lhs.ty(&self.body.local_decls, self.tcx));
+                        let elem_size = ptr_ty
+                            .builtin_deref(true)
+                            .and_then(|elem| {
+                                self.tcx
+                                    .layout_of(
+                                        TypingEnv::fully_monomorphized().as_query_input(elem),
+                                    )
+                                    .ok()
+                            })
+                            .map(|l| l.size.bytes() as u16)
+                            .unwrap_or(1);
+                        if elem_size == 1 {
+                            (Op::Add(l, r), lkind)
+                        } else {
+                            let sz = self.fresh_vreg();
+                            insts.push(Inst {
+                                dst: Some(sz),
+                                kind: IntKind::U16,
+                                op: Op::Const(elem_size),
+                            });
+                            let sym_idx = self.intern_sym("__sm83_mul16".to_string());
+                            let scaled = self.fresh_vreg();
+                            insts.push(Inst {
+                                dst: Some(scaled),
+                                kind: IntKind::U16,
+                                op: Op::Call {
+                                    sym_idx,
+                                    args: vec![(r, IntKind::U16), (sz, IntKind::U16)],
+                                    has_ret: true,
+                                },
+                            });
+                            (Op::Add(l, scaled), lkind)
+                        }
+                    }
+                    BinOp::Cmp => {
+                        let sym_idx = self.intern_sym(if lkind.bits <= 8 {
+                            "__sm83_cmp8".to_string()
+                        } else {
+                            "__sm83_cmp16".to_string()
+                        });
+                        (
+                            Op::Call {
+                                sym_idx,
+                                args: vec![(l, lkind), (r, lkind)],
+                                has_ret: true,
+                            },
+                            IntKind::I8,
+                        )
+                    }
+                    _ => {
+                        return Err(CodegenError::UnsupportedRvalue {
+                            span,
+                            kind: "BinaryOp",
+                        });
+                    }
+                };
+                insts.push(Inst {
+                    dst: Some(dst),
+                    kind: out_kind,
+                    op,
+                });
+                Ok((Some(dst), Some(out_kind)))
+            }
+            Rvalue::Ref(_, _, place) | Rvalue::RawPtr(_, place) => {
+                let (addr, offset) = self.lower_place_addr(place, insts, span)?;
+                if offset == 0 {
+                    Ok((Some(addr), Some(IntKind::U16)))
+                } else {
+                    let off_v = self.fresh_vreg();
+                    insts.push(Inst {
+                        dst: Some(off_v),
+                        kind: IntKind::U16,
+                        op: Op::Const(offset as u16),
+                    });
+                    let dst = self.fresh_vreg();
+                    insts.push(Inst {
+                        dst: Some(dst),
+                        kind: IntKind::U16,
+                        op: Op::Add(addr, off_v),
+                    });
+                    Ok((Some(dst), Some(IntKind::U16)))
+                }
+            }
+            Rvalue::Discriminant(place) => self.lower_discriminant(place, insts, span),
+            Rvalue::Cast(
+                CastKind::IntToInt
+                | CastKind::IntToFloat
+                | CastKind::Transmute
+                | CastKind::PtrToPtr
+                | CastKind::PointerCoercion(_, _)
+                | CastKind::PointerExposeProvenance
+                | CastKind::PointerWithExposedProvenance,
+                op,
+                target_ty,
+            ) => {
+                let op_ty = self.mono(op.ty(&self.body.local_decls, self.tcx));
+                if let TyKind::FnDef(def_id, substs) = op_ty.kind() {
+                    let sym = Instance::try_resolve(
+                        self.tcx,
+                        TypingEnv::fully_monomorphized(),
+                        *def_id,
+                        substs.skip_binder(),
+                    )
+                    .ok()
+                    .flatten()
+                    .map(|inst| self.tcx.symbol_name(inst).name.to_string())
+                    .unwrap_or_else(|| "__sm83_fn_stub".to_string());
+                    let sym_idx = self.intern_sym(sym);
+                    let dst = self.fresh_vreg();
+                    insts.push(Inst {
+                        dst: Some(dst),
+                        kind: IntKind::U16,
+                        op: Op::SymAddr { sym_idx },
+                    });
+                    return Ok((Some(dst), Some(IntKind::U16)));
+                }
+                let src = match classify_type(self.tcx, op_ty, span)? {
+                    LocalKind::Stack(_) => match op {
+                        Operand::Copy(p) | Operand::Move(p) => {
+                            let (addr, off) = self.lower_place_addr(p, insts, span)?;
+                            let v = self.fresh_vreg();
+                            insts.push(Inst {
+                                dst: Some(v),
+                                kind: IntKind::U16,
+                                op: Op::Load { addr, offset: off },
+                            });
+                            v
+                        }
+                        Operand::Constant(c) => {
+                            let val = eval_const(&self.mono(c.const_), self.tcx, span)?;
+                            let v = self.fresh_vreg();
+                            insts.push(Inst {
+                                dst: Some(v),
+                                kind: IntKind::U16,
+                                op: Op::Const(val),
+                            });
+                            v
+                        }
+                        Operand::RuntimeChecks(_) => {
+                            let v = self.fresh_vreg();
+                            insts.push(Inst {
+                                dst: Some(v),
+                                kind: IntKind::U16,
+                                op: Op::Const(0),
+                            });
+                            v
+                        }
+                    },
+                    _ => {
+                        let (v, _) = self.lower_operand(op, insts, span)?;
+                        v
+                    }
+                };
+                let target_ty = self.mono(*target_ty);
+                let target_kind = int_kind_of(self.tcx, target_ty, span)?;
+                let dst = self.fresh_vreg();
+                let kind = target_kind.unwrap_or(IntKind::U8);
+                insts.push(Inst {
+                    dst: Some(dst),
+                    kind,
+                    op: Op::Copy(src),
+                });
+                Ok((Some(dst), target_kind))
+            }
+            Rvalue::Aggregate(_, fields) if fields.is_empty() => Ok((None, None)),
+            other => {
+                let kind = match other {
+                    Rvalue::Use(..) => "Use",
+                    Rvalue::Repeat(_, _) => "Repeat",
+                    Rvalue::Ref(_, _, _) => "Ref",
+                    Rvalue::RawPtr(_, _) => "RawPtr",
+                    Rvalue::ThreadLocalRef(_) => "ThreadLocalRef",
+                    Rvalue::Cast(_, _, _) => "Cast",
+                    Rvalue::BinaryOp(_, _) => "BinaryOp",
+                    Rvalue::UnaryOp(_, _) => "UnaryOp",
+                    Rvalue::Discriminant(_) => "Discriminant",
+                    Rvalue::Aggregate(_, _) => "Aggregate",
+                    Rvalue::CopyForDeref(_) => "CopyForDeref",
+                    Rvalue::WrapUnsafeBinder(_, _) => "WrapUnsafeBinder",
+                    _ => "Other",
+                };
+                Err(CodegenError::UnsupportedRvalue { span, kind })
+            }
+        }
+    }
+}
+
+fn eval_const<'tcx>(c: &Const<'tcx>, tcx: TyCtxt<'tcx>, span: Span) -> Result<u16> {
+    let cv = c
+        .eval(tcx, TypingEnv::fully_monomorphized(), span)
+        .map_err(|_| CodegenError::ConstEval { span })?;
+    match cv {
+        ConstValue::ZeroSized => Ok(0),
+        ConstValue::Scalar(scalar) => match scalar {
+            rustc_middle::mir::interpret::Scalar::Int(int) => Ok(int.to_bits(int.size()) as u16),
+            rustc_middle::mir::interpret::Scalar::Ptr(ptr, _) => {
+                Ok(ptr.into_raw_parts().1.bytes() as u16)
+            }
+        },
+        ConstValue::Slice { meta, .. } => Ok(meta as u16),
+        ConstValue::Indirect { alloc_id, offset } => {
+            let alloc = tcx.global_alloc(alloc_id).unwrap_memory();
+            let start = offset.bytes() as usize;
+            let len = alloc.inner().len().saturating_sub(start).min(2);
+            let bytes = alloc
+                .inner()
+                .inspect_with_uninit_and_ptr_outside_interpreter(start..start + len);
+            let mut val = 0u16;
+            for (i, &b) in bytes.iter().enumerate() {
+                val |= u16::from(b) << (i * 8);
+            }
+            Ok(val)
+        }
+    }
+}
+
+pub fn lower_mir<'tcx>(tcx: TyCtxt<'tcx>, instance: Instance<'tcx>) -> Result<FuncIr> {
+    let body = tcx.instance_mir(instance.def);
+    let symbol = tcx.symbol_name(instance).name.to_string();
+    let mir_text = String::new();
+
+    let mut lowerer = MirLowerer::new(tcx, instance, body);
+    let ret_ty = lowerer.mono(body.return_ty());
+    let ret_kind = match classify_type(tcx, ret_ty, body.span)? {
+        LocalKind::Zst => None,
+        LocalKind::Scalar(k) => Some(k),
+        LocalKind::Stack(_) => Some(IntKind::U16),
+    };
+
+    let mut entry_params = Vec::new();
+    let mut entry_insts = Vec::new();
+    for (idx, arg) in body.args_iter().enumerate() {
+        let ty = lowerer.mono(body.local_decls[arg].ty);
+        let span = body.local_decls[arg].source_info.span;
+        match classify_type(tcx, ty, span)? {
+            LocalKind::Zst => {
+                lowerer.locals.insert(arg, (None, None));
+            }
+            LocalKind::Scalar(kind) => {
+                let vreg = lowerer.fresh_vreg();
+                entry_params.push((vreg, kind));
+                lowerer.locals.insert(arg, (Some(vreg), Some(kind)));
+            }
+            LocalKind::Stack(size) => {
+                let arg_ptr = lowerer.fresh_vreg();
+                entry_params.push((arg_ptr, IntKind::U16));
+                let slot_off = lowerer.alloc_local_stack(arg, span)?;
+                let dst_addr = lowerer.fresh_vreg();
+                entry_insts.push(Inst {
+                    dst: Some(dst_addr),
+                    kind: IntKind::U16,
+                    op: Op::StackAddr { offset: slot_off },
+                });
+                entry_insts.push(Inst {
+                    dst: None,
+                    kind: IntKind::U16,
+                    op: Op::MemCopy {
+                        dst: dst_addr,
+                        src: arg_ptr,
+                        size,
+                    },
+                });
+            }
+        }
+        let _ = idx;
+    }
+
+    // Pre-allocate VRegs for all non-arg Scalar locals so out-of-order CFG blocks
+    // (where a predecessor has a higher BasicBlock index) always find their locals.
+    for (local, decl) in body.local_decls.iter_enumerated() {
+        if lowerer.locals.contains_key(&local) || lowerer.local_stack_slots.contains_key(&local) {
+            continue;
+        }
+        let ty = lowerer.mono(decl.ty);
+        if let LocalKind::Scalar(kind) = classify_type(tcx, ty, decl.source_info.span)? {
+            let vreg = lowerer.fresh_vreg();
+            lowerer.locals.insert(local, (Some(vreg), Some(kind)));
+        }
+    }
+
+    // Pre-assign BlockIds in traversal order.
+    for (bb, _) in body.basic_blocks.iter_enumerated() {
+        lowerer.block_id(bb);
+    }
+
+    for (bb, data) in body.basic_blocks.iter_enumerated() {
+        let id = lowerer.block_id(bb);
+        let mut insts = if id.0 == 0 {
+            std::mem::take(&mut entry_insts)
+        } else {
+            Vec::new()
+        };
+
+        for stmt in &data.statements {
+            let span = stmt.source_info.span;
+            match &stmt.kind {
+                StatementKind::Assign(assign) => {
+                    let (place, rvalue) = &**assign;
+                    let place_ty =
+                        lowerer.mono(place.ty(&lowerer.body.local_decls, lowerer.tcx).ty);
+                    match classify_type(lowerer.tcx, place_ty, span)? {
+                        LocalKind::Zst => {}
+                        LocalKind::Scalar(kind) => {
+                            let (dst_opt, _) = lowerer.lower_rvalue(rvalue, &mut insts, span)?;
+                            if place.projection.is_empty()
+                                && !lowerer.local_stack_slots.contains_key(&place.local)
+                            {
+                                if let Some(val) = dst_opt {
+                                    if let Some(&(Some(canon), _)) =
+                                        lowerer.locals.get(&place.local)
+                                    {
+                                        insts.push(Inst {
+                                            dst: Some(canon),
+                                            kind,
+                                            op: Op::Copy(val),
+                                        });
+                                    } else {
+                                        lowerer.locals.insert(place.local, (Some(val), Some(kind)));
+                                    }
+                                }
+                            } else if let Some(val) = dst_opt {
+                                let (addr, offset) =
+                                    lowerer.lower_place_addr(place, &mut insts, span)?;
+                                insts.push(Inst {
+                                    dst: None,
+                                    kind,
+                                    op: Op::Store {
+                                        addr,
+                                        offset,
+                                        val,
+                                        bits: kind.bits,
+                                    },
+                                });
+                            }
+                        }
+                        LocalKind::Stack(size) => {
+                            let (dst_addr, dst_off) =
+                                lowerer.lower_place_addr(place, &mut insts, span)?;
+                            match rvalue {
+                                Rvalue::Use(
+                                    Operand::Copy(src_place) | Operand::Move(src_place),
+                                    _,
+                                )
+                                | Rvalue::CopyForDeref(src_place) => {
+                                    let (src_addr, src_off) =
+                                        lowerer.lower_place_addr(src_place, &mut insts, span)?;
+                                    let final_dst = if dst_off == 0 {
+                                        dst_addr
+                                    } else {
+                                        let o = lowerer.fresh_vreg();
+                                        insts.push(Inst {
+                                            dst: Some(o),
+                                            kind: IntKind::U16,
+                                            op: Op::Const(dst_off as u16),
+                                        });
+                                        let d = lowerer.fresh_vreg();
+                                        insts.push(Inst {
+                                            dst: Some(d),
+                                            kind: IntKind::U16,
+                                            op: Op::Add(dst_addr, o),
+                                        });
+                                        d
+                                    };
+                                    let final_src = if src_off == 0 {
+                                        src_addr
+                                    } else {
+                                        let o = lowerer.fresh_vreg();
+                                        insts.push(Inst {
+                                            dst: Some(o),
+                                            kind: IntKind::U16,
+                                            op: Op::Const(src_off as u16),
+                                        });
+                                        let s = lowerer.fresh_vreg();
+                                        insts.push(Inst {
+                                            dst: Some(s),
+                                            kind: IntKind::U16,
+                                            op: Op::Add(src_addr, o),
+                                        });
+                                        s
+                                    };
+                                    insts.push(Inst {
+                                        dst: None,
+                                        kind: IntKind::U16,
+                                        op: Op::MemCopy {
+                                            dst: final_dst,
+                                            src: final_src,
+                                            size,
+                                        },
+                                    });
+                                }
+                                Rvalue::Use(Operand::Constant(c), _) => {
+                                    lowerer.lower_const_bytes(
+                                        &c.const_, dst_addr, dst_off, size, &mut insts, span,
+                                    )?;
+                                }
+                                Rvalue::Aggregate(agg_kind, fields) => {
+                                    let layout = lowerer
+                                        .tcx
+                                        .layout_of(
+                                            TypingEnv::fully_monomorphized()
+                                                .as_query_input(place_ty),
+                                        )
+                                        .map_err(|_| CodegenError::UnsupportedType {
+                                            span,
+                                            ty: place_ty.to_string(),
+                                        })?;
+                                    let variant_layout = match &**agg_kind {
+                                        AggregateKind::Adt(_, variant_idx, _, _, _) => {
+                                            let cx = LayoutCx::new(
+                                                lowerer.tcx,
+                                                TypingEnv::fully_monomorphized(),
+                                            );
+                                            layout.for_variant(&cx, *variant_idx)
+                                        }
+                                        _ => layout,
+                                    };
+                                    for (idx, field_op) in fields.iter_enumerated() {
+                                        let field_ty = lowerer.mono(
+                                            field_op.ty(&lowerer.body.local_decls, lowerer.tcx),
+                                        );
+                                        let field_off = dst_off
+                                            + variant_layout.fields.offset(idx.as_usize()).bytes()
+                                                as i16;
+                                        match classify_type(lowerer.tcx, field_ty, span)? {
+                                            LocalKind::Zst => {}
+                                            LocalKind::Scalar(fk) => {
+                                                let (val, _) = lowerer
+                                                    .lower_operand(field_op, &mut insts, span)?;
+                                                insts.push(Inst {
+                                                    dst: None,
+                                                    kind: fk,
+                                                    op: Op::Store {
+                                                        addr: dst_addr,
+                                                        offset: field_off,
+                                                        val,
+                                                        bits: fk.bits,
+                                                    },
+                                                });
+                                            }
+                                            LocalKind::Stack(fsize) => match field_op {
+                                                Operand::Copy(sp) | Operand::Move(sp) => {
+                                                    let (sa, so) = lowerer
+                                                        .lower_place_addr(sp, &mut insts, span)?;
+                                                    let src_p = if so == 0 {
+                                                        sa
+                                                    } else {
+                                                        let o = lowerer.fresh_vreg();
+                                                        insts.push(Inst {
+                                                            dst: Some(o),
+                                                            kind: IntKind::U16,
+                                                            op: Op::Const(so as u16),
+                                                        });
+                                                        let p = lowerer.fresh_vreg();
+                                                        insts.push(Inst {
+                                                            dst: Some(p),
+                                                            kind: IntKind::U16,
+                                                            op: Op::Add(sa, o),
+                                                        });
+                                                        p
+                                                    };
+                                                    let dst_p = if field_off == 0 {
+                                                        dst_addr
+                                                    } else {
+                                                        let o = lowerer.fresh_vreg();
+                                                        insts.push(Inst {
+                                                            dst: Some(o),
+                                                            kind: IntKind::U16,
+                                                            op: Op::Const(field_off as u16),
+                                                        });
+                                                        let p = lowerer.fresh_vreg();
+                                                        insts.push(Inst {
+                                                            dst: Some(p),
+                                                            kind: IntKind::U16,
+                                                            op: Op::Add(dst_addr, o),
+                                                        });
+                                                        p
+                                                    };
+                                                    insts.push(Inst {
+                                                        dst: None,
+                                                        kind: IntKind::U16,
+                                                        op: Op::MemCopy {
+                                                            dst: dst_p,
+                                                            src: src_p,
+                                                            size: fsize,
+                                                        },
+                                                    });
+                                                }
+                                                Operand::Constant(c) => {
+                                                    lowerer.lower_const_bytes(
+                                                        &c.const_, dst_addr, field_off, fsize,
+                                                        &mut insts, span,
+                                                    )?;
+                                                }
+                                                Operand::RuntimeChecks(_) => {}
+                                            },
+                                        }
+                                    }
+                                }
+                                Rvalue::Cast(_, op, _) => {
+                                    let op_ty =
+                                        lowerer.mono(op.ty(&lowerer.body.local_decls, lowerer.tcx));
+                                    match classify_type(lowerer.tcx, op_ty, span)? {
+                                        LocalKind::Zst => {}
+                                        LocalKind::Scalar(sk) => {
+                                            let (val, _) =
+                                                lowerer.lower_operand(op, &mut insts, span)?;
+                                            insts.push(Inst {
+                                                dst: None,
+                                                kind: sk,
+                                                op: Op::Store {
+                                                    addr: dst_addr,
+                                                    offset: dst_off,
+                                                    val,
+                                                    bits: sk.bits,
+                                                },
+                                            });
+                                            // If unsizing &[T; N] / &Array -> &[T], store array length in meta word.
+                                            if size >= 4
+                                                && let Some(pointee) = op_ty.builtin_deref(true)
+                                                && let TyKind::Array(_, len_const) = pointee.kind()
+                                                && let Some(len) =
+                                                    len_const.try_to_target_usize(lowerer.tcx)
+                                            {
+                                                let lv = lowerer.fresh_vreg();
+                                                insts.push(Inst {
+                                                    dst: Some(lv),
+                                                    kind: IntKind::U16,
+                                                    op: Op::Const(len as u16),
+                                                });
+                                                insts.push(Inst {
+                                                    dst: None,
+                                                    kind: IntKind::U16,
+                                                    op: Op::Store {
+                                                        addr: dst_addr,
+                                                        offset: dst_off + 2,
+                                                        val: lv,
+                                                        bits: 16,
+                                                    },
+                                                });
+                                            }
+                                        }
+                                        LocalKind::Stack(ssize) => {
+                                            if let Operand::Copy(sp) | Operand::Move(sp) = op {
+                                                let (sa, so) = lowerer
+                                                    .lower_place_addr(sp, &mut insts, span)?;
+                                                let src_p = if so == 0 {
+                                                    sa
+                                                } else {
+                                                    let o = lowerer.fresh_vreg();
+                                                    insts.push(Inst {
+                                                        dst: Some(o),
+                                                        kind: IntKind::U16,
+                                                        op: Op::Const(so as u16),
+                                                    });
+                                                    let p = lowerer.fresh_vreg();
+                                                    insts.push(Inst {
+                                                        dst: Some(p),
+                                                        kind: IntKind::U16,
+                                                        op: Op::Add(sa, o),
+                                                    });
+                                                    p
+                                                };
+                                                let dst_p = if dst_off == 0 {
+                                                    dst_addr
+                                                } else {
+                                                    let o = lowerer.fresh_vreg();
+                                                    insts.push(Inst {
+                                                        dst: Some(o),
+                                                        kind: IntKind::U16,
+                                                        op: Op::Const(dst_off as u16),
+                                                    });
+                                                    let p = lowerer.fresh_vreg();
+                                                    insts.push(Inst {
+                                                        dst: Some(p),
+                                                        kind: IntKind::U16,
+                                                        op: Op::Add(dst_addr, o),
+                                                    });
+                                                    p
+                                                };
+                                                insts.push(Inst {
+                                                    dst: None,
+                                                    kind: IntKind::U16,
+                                                    op: Op::MemCopy {
+                                                        dst: dst_p,
+                                                        src: src_p,
+                                                        size: size.min(ssize),
+                                                    },
+                                                });
+                                            } else if let Operand::Constant(c) = op {
+                                                lowerer.lower_const_bytes(
+                                                    &c.const_, dst_addr, dst_off, size, &mut insts,
+                                                    span,
+                                                )?;
+                                            }
+                                        }
+                                    }
+                                }
+                                Rvalue::Repeat(op, count) => {
+                                    let n = lowerer
+                                        .mono(*count)
+                                        .try_to_target_usize(lowerer.tcx)
+                                        .unwrap_or(0)
+                                        as usize;
+                                    let op_ty =
+                                        lowerer.mono(op.ty(&lowerer.body.local_decls, lowerer.tcx));
+                                    match classify_type(lowerer.tcx, op_ty, span)? {
+                                        LocalKind::Zst => {}
+                                        LocalKind::Scalar(sk) => {
+                                            let (val, _) =
+                                                lowerer.lower_operand(op, &mut insts, span)?;
+                                            let elem_bytes = (sk.bits.div_ceil(8)) as i16;
+                                            for i in 0..n.min(16) {
+                                                insts.push(Inst {
+                                                    dst: None,
+                                                    kind: sk,
+                                                    op: Op::Store {
+                                                        addr: dst_addr,
+                                                        offset: dst_off + (i as i16) * elem_bytes,
+                                                        val,
+                                                        bits: sk.bits,
+                                                    },
+                                                });
+                                            }
+                                        }
+                                        LocalKind::Stack(esize) => {
+                                            if n > 0 && n <= 8 {
+                                                let sp = lowerer.lower_stack_operand_ptr(
+                                                    op, esize, &mut insts, span,
+                                                )?;
+                                                for i in 0..n {
+                                                    let elem_off =
+                                                        dst_off + (i as u16 * esize) as i16;
+                                                    let dp = if elem_off == 0 {
+                                                        dst_addr
+                                                    } else {
+                                                        let o = lowerer.fresh_vreg();
+                                                        insts.push(Inst {
+                                                            dst: Some(o),
+                                                            kind: IntKind::U16,
+                                                            op: Op::Const(elem_off as u16),
+                                                        });
+                                                        let p = lowerer.fresh_vreg();
+                                                        insts.push(Inst {
+                                                            dst: Some(p),
+                                                            kind: IntKind::U16,
+                                                            op: Op::Add(dst_addr, o),
+                                                        });
+                                                        p
+                                                    };
+                                                    insts.push(Inst {
+                                                        dst: None,
+                                                        kind: IntKind::U16,
+                                                        op: Op::MemCopy {
+                                                            dst: dp,
+                                                            src: sp,
+                                                            size: esize,
+                                                        },
+                                                    });
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                                Rvalue::Ref(_, _, src_place) | Rvalue::RawPtr(_, src_place) => {
+                                    if src_place.projection.len() == 1
+                                        && matches!(src_place.projection[0], ProjectionElem::Deref)
+                                        && let Some(&src_slot) =
+                                            lowerer.local_stack_slots.get(&src_place.local)
+                                    {
+                                        let src_p = lowerer.fresh_vreg();
+                                        insts.push(Inst {
+                                            dst: Some(src_p),
+                                            kind: IntKind::U16,
+                                            op: Op::StackAddr { offset: src_slot },
+                                        });
+                                        let dst_p = if dst_off == 0 {
+                                            dst_addr
+                                        } else {
+                                            let o = lowerer.fresh_vreg();
+                                            insts.push(Inst {
+                                                dst: Some(o),
+                                                kind: IntKind::U16,
+                                                op: Op::Const(dst_off as u16),
+                                            });
+                                            let p = lowerer.fresh_vreg();
+                                            insts.push(Inst {
+                                                dst: Some(p),
+                                                kind: IntKind::U16,
+                                                op: Op::Add(dst_addr, o),
+                                            });
+                                            p
+                                        };
+                                        insts.push(Inst {
+                                            dst: None,
+                                            kind: IntKind::U16,
+                                            op: Op::MemCopy {
+                                                dst: dst_p,
+                                                src: src_p,
+                                                size,
+                                            },
+                                        });
+                                    } else {
+                                        let (sa, so) = lowerer
+                                            .lower_place_addr(src_place, &mut insts, span)?;
+                                        let ptr = if so == 0 {
+                                            sa
+                                        } else {
+                                            let o = lowerer.fresh_vreg();
+                                            insts.push(Inst {
+                                                dst: Some(o),
+                                                kind: IntKind::U16,
+                                                op: Op::Const(so as u16),
+                                            });
+                                            let p = lowerer.fresh_vreg();
+                                            insts.push(Inst {
+                                                dst: Some(p),
+                                                kind: IntKind::U16,
+                                                op: Op::Add(sa, o),
+                                            });
+                                            p
+                                        };
+                                        insts.push(Inst {
+                                            dst: None,
+                                            kind: IntKind::U16,
+                                            op: Op::Store {
+                                                addr: dst_addr,
+                                                offset: dst_off,
+                                                val: ptr,
+                                                bits: 16,
+                                            },
+                                        });
+                                    }
+                                }
+                                Rvalue::BinaryOp(binop, pair) => {
+                                    let (lhs, rhs) = &**pair;
+                                    let lty = lowerer
+                                        .mono(lhs.ty(&lowerer.body.local_decls, lowerer.tcx));
+                                    let rty = lowerer
+                                        .mono(rhs.ty(&lowerer.body.local_decls, lowerer.tcx));
+                                    let tag = wide_type_tag(place_ty)
+                                        .or_else(|| wide_type_tag(lty))
+                                        .map(|(t, _)| t)
+                                        .unwrap_or("wide");
+                                    let lsize = wide_type_tag(lty).map(|(_, s)| s).unwrap_or(2);
+                                    let rsize = wide_type_tag(rty).map(|(_, s)| s).unwrap_or(2);
+                                    let lp = lowerer
+                                        .lower_stack_operand_ptr(lhs, lsize, &mut insts, span)?;
+                                    let rp = lowerer
+                                        .lower_stack_operand_ptr(rhs, rsize, &mut insts, span)?;
+                                    let dst_p = if dst_off == 0 {
+                                        dst_addr
+                                    } else {
+                                        let o = lowerer.fresh_vreg();
+                                        insts.push(Inst {
+                                            dst: Some(o),
+                                            kind: IntKind::U16,
+                                            op: Op::Const(dst_off as u16),
+                                        });
+                                        let p = lowerer.fresh_vreg();
+                                        insts.push(Inst {
+                                            dst: Some(p),
+                                            kind: IntKind::U16,
+                                            op: Op::Add(dst_addr, o),
+                                        });
+                                        p
+                                    };
+                                    let op_name = match binop {
+                                        BinOp::Add | BinOp::AddUnchecked => "add",
+                                        BinOp::Sub | BinOp::SubUnchecked => "sub",
+                                        BinOp::Mul | BinOp::MulUnchecked => "mul",
+                                        BinOp::Div => "div",
+                                        BinOp::Rem => "rem",
+                                        BinOp::BitAnd => "and",
+                                        BinOp::BitOr => "or",
+                                        BinOp::BitXor => "xor",
+                                        BinOp::Shl | BinOp::ShlUnchecked => "shl",
+                                        BinOp::Shr | BinOp::ShrUnchecked => "shr",
+                                        BinOp::AddWithOverflow => "add_ovf",
+                                        BinOp::SubWithOverflow => "sub_ovf",
+                                        BinOp::MulWithOverflow => "mul_ovf",
+                                        _ => "binop",
+                                    };
+                                    let sym_idx =
+                                        lowerer.intern_sym(format!("__sm83_{op_name}_{tag}"));
+                                    insts.push(Inst {
+                                        dst: None,
+                                        kind: IntKind::U16,
+                                        op: Op::Call {
+                                            sym_idx,
+                                            args: vec![
+                                                (dst_p, IntKind::U16),
+                                                (lp, IntKind::U16),
+                                                (rp, IntKind::U16),
+                                            ],
+                                            has_ret: false,
+                                        },
+                                    });
+                                }
+                                Rvalue::UnaryOp(unop, op) => {
+                                    let op_ty =
+                                        lowerer.mono(op.ty(&lowerer.body.local_decls, lowerer.tcx));
+                                    let tag = wide_type_tag(place_ty)
+                                        .or_else(|| wide_type_tag(op_ty))
+                                        .map(|(t, _)| t)
+                                        .unwrap_or("wide");
+                                    let osize =
+                                        wide_type_tag(op_ty).map(|(_, s)| s).unwrap_or(size);
+                                    let sp = lowerer
+                                        .lower_stack_operand_ptr(op, osize, &mut insts, span)?;
+                                    let dst_p = if dst_off == 0 {
+                                        dst_addr
+                                    } else {
+                                        let o = lowerer.fresh_vreg();
+                                        insts.push(Inst {
+                                            dst: Some(o),
+                                            kind: IntKind::U16,
+                                            op: Op::Const(dst_off as u16),
+                                        });
+                                        let p = lowerer.fresh_vreg();
+                                        insts.push(Inst {
+                                            dst: Some(p),
+                                            kind: IntKind::U16,
+                                            op: Op::Add(dst_addr, o),
+                                        });
+                                        p
+                                    };
+                                    let op_name = match unop {
+                                        UnOp::Neg => "neg",
+                                        UnOp::Not => "not",
+                                        _ => "unop",
+                                    };
+                                    let sym_idx =
+                                        lowerer.intern_sym(format!("__sm83_{op_name}_{tag}"));
+                                    insts.push(Inst {
+                                        dst: None,
+                                        kind: IntKind::U16,
+                                        op: Op::Call {
+                                            sym_idx,
+                                            args: vec![(dst_p, IntKind::U16), (sp, IntKind::U16)],
+                                            has_ret: false,
+                                        },
+                                    });
+                                }
+                                other => {
+                                    let kind = match other {
+                                        Rvalue::Use(..) => "StackUse",
+                                        Rvalue::Repeat(_, _) => "StackRepeat",
+                                        Rvalue::Ref(_, _, _) => "StackRef",
+                                        Rvalue::RawPtr(_, _) => "StackRawPtr",
+                                        Rvalue::BinaryOp(_, _) => "StackBinaryOp",
+                                        Rvalue::UnaryOp(_, _) => "StackUnaryOp",
+                                        Rvalue::Discriminant(_) => "StackDiscriminant",
+                                        Rvalue::ThreadLocalRef(_) => "StackThreadLocalRef",
+                                        Rvalue::WrapUnsafeBinder(_, _) => "StackWrapUnsafeBinder",
+                                        _ => "StackOther",
+                                    };
+                                    return Err(CodegenError::UnsupportedRvalue { span, kind });
+                                }
+                            }
+                        }
+                    }
+                }
+                StatementKind::SetDiscriminant { .. }
+                | StatementKind::StorageLive(_)
+                | StatementKind::StorageDead(_)
+                | StatementKind::FakeRead(_)
+                | StatementKind::AscribeUserType(_, _)
+                | StatementKind::Coverage(_)
+                | StatementKind::ConstEvalCounter
+                | StatementKind::PlaceMention(_)
+                | StatementKind::BackwardIncompatibleDropHint { .. }
+                | StatementKind::Nop => {}
+                StatementKind::Intrinsic(intr) => match &**intr {
+                    NonDivergingIntrinsic::Assume(_) => {}
+                    NonDivergingIntrinsic::CopyNonOverlapping(cno) => {
+                        let (src, _) = lowerer.lower_operand(&cno.src, &mut insts, span)?;
+                        let (dst, _) = lowerer.lower_operand(&cno.dst, &mut insts, span)?;
+                        let (count, _) = lowerer.lower_operand(&cno.count, &mut insts, span)?;
+                        let sym_idx = lowerer.intern_sym("__sm83_memcpy".to_string());
+                        insts.push(Inst {
+                            dst: None,
+                            kind: IntKind::U16,
+                            op: Op::Call {
+                                sym_idx,
+                                args: vec![
+                                    (dst, IntKind::U16),
+                                    (src, IntKind::U16),
+                                    (count, IntKind::U16),
+                                ],
+                                has_ret: false,
+                            },
+                        });
+                    }
+                },
+            }
+        }
+
+        let term_data = data.terminator();
+        let span = term_data.source_info.span;
+        let term = match &term_data.kind {
+            TerminatorKind::Return => {
+                let ret = if let Some(&slot_off) = lowerer
+                    .local_stack_slots
+                    .get(&rustc_middle::mir::RETURN_PLACE)
+                {
+                    let addr = lowerer.fresh_vreg();
+                    insts.push(Inst {
+                        dst: Some(addr),
+                        kind: IntKind::U16,
+                        op: Op::StackAddr { offset: slot_off },
+                    });
+                    Some(addr)
+                } else {
+                    match lowerer.locals.get(&rustc_middle::mir::RETURN_PLACE) {
+                        Some(&(Some(v), _)) => Some(v),
+                        _ => None,
+                    }
+                };
+                Terminator::Return { ret }
+            }
+            TerminatorKind::Goto { target, .. } => Terminator::Goto {
+                target: lowerer.block_id(*target),
+                args: Vec::new(),
+            },
+            TerminatorKind::SwitchInt { discr, targets } => {
+                let discr_ty = lowerer.mono(discr.ty(&lowerer.body.local_decls, lowerer.tcx));
+                let (cond, cond_kind) = match classify_type(lowerer.tcx, discr_ty, span)? {
+                    LocalKind::Stack(size) => {
+                        let ptr = lowerer.lower_stack_operand_ptr(discr, size, &mut insts, span)?;
+                        let v = lowerer.fresh_vreg();
+                        insts.push(Inst {
+                            dst: Some(v),
+                            kind: IntKind::U16,
+                            op: Op::Load {
+                                addr: ptr,
+                                offset: 0,
+                            },
+                        });
+                        (v, IntKind::U16)
+                    }
+                    _ => lowerer.lower_operand(discr, &mut insts, span)?,
+                };
+                let mut iter = targets.iter().collect::<Vec<_>>();
+                let otherwise = lowerer.block_id(targets.otherwise());
+                if iter.is_empty() {
+                    Terminator::Goto {
+                        target: otherwise,
+                        args: Vec::new(),
+                    }
+                } else if iter.len() == 1 {
+                    let (val, branch_target) = iter[0];
+                    let (then_bb, else_bb) = if val == 0 {
+                        (otherwise, lowerer.block_id(branch_target))
+                    } else {
+                        (lowerer.block_id(branch_target), otherwise)
+                    };
+                    Terminator::Branch {
+                        cond,
+                        then_bb,
+                        then_args: Vec::new(),
+                        else_bb,
+                        else_args: Vec::new(),
+                    }
+                } else {
+                    // Multi-way SwitchInt: chain synthetic compare-and-branch blocks.
+                    let (first_val, first_target) = iter.remove(0);
+                    let first_bb = lowerer.block_id(first_target);
+                    let mut next_fallthrough =
+                        BlockId(lowerer.bb_map.len() as u32 + lowerer.blocks.len() as u32 + 1000);
+                    let mut extra_blocks = Vec::new();
+                    let first_cmp_c = lowerer.fresh_vreg();
+                    insts.push(Inst {
+                        dst: Some(first_cmp_c),
+                        kind: cond_kind,
+                        op: Op::Const(first_val as u16),
+                    });
+                    let first_eq = lowerer.fresh_vreg();
+                    insts.push(Inst {
+                        dst: Some(first_eq),
+                        kind: IntKind::BOOL,
+                        op: Op::Cmp {
+                            cond: CmpCond::Eq,
+                            signed: false,
+                            lhs: cond,
+                            rhs: first_cmp_c,
+                        },
+                    });
+                    let root_term = Terminator::Branch {
+                        cond: first_eq,
+                        then_bb: first_bb,
+                        then_args: Vec::new(),
+                        else_bb: next_fallthrough,
+                        else_args: Vec::new(),
+                    };
+                    for (idx, (val, tgt)) in iter.iter().enumerate() {
+                        let cur_id = next_fallthrough;
+                        let is_last = idx + 1 == iter.len();
+                        let else_bb = if is_last {
+                            otherwise
+                        } else {
+                            next_fallthrough = BlockId(cur_id.0 + 1);
+                            next_fallthrough
+                        };
+                        let mut b_insts = Vec::new();
+                        let c = lowerer.fresh_vreg();
+                        b_insts.push(Inst {
+                            dst: Some(c),
+                            kind: cond_kind,
+                            op: Op::Const(*val as u16),
+                        });
+                        let eq = lowerer.fresh_vreg();
+                        b_insts.push(Inst {
+                            dst: Some(eq),
+                            kind: IntKind::BOOL,
+                            op: Op::Cmp {
+                                cond: CmpCond::Eq,
+                                signed: false,
+                                lhs: cond,
+                                rhs: c,
+                            },
+                        });
+                        extra_blocks.push(Block {
+                            id: cur_id,
+                            params: Vec::new(),
+                            insts: b_insts,
+                            term: Terminator::Branch {
+                                cond: eq,
+                                then_bb: lowerer.block_id(*tgt),
+                                then_args: Vec::new(),
+                                else_bb,
+                                else_args: Vec::new(),
+                            },
+                        });
+                    }
+                    lowerer.blocks.extend(extra_blocks);
+                    root_term
+                }
+            }
+            TerminatorKind::Call {
+                func,
+                args,
+                destination,
+                target,
+                ..
+            } => {
+                let callee_ty = lowerer.mono(func.ty(body, tcx));
+                let mut fn_ptr_vreg = None;
+                let sym_opt = match callee_ty.kind() {
+                    TyKind::FnDef(def_id, substs) => {
+                        let inst = Instance::try_resolve(
+                            tcx,
+                            rustc_middle::ty::TypingEnv::fully_monomorphized(),
+                            *def_id,
+                            substs.skip_binder(),
+                        )
+                        .ok()
+                        .flatten()
+                        .ok_or(CodegenError::UnsupportedTerminator { span, kind: "Call" })?;
+                        Some(tcx.symbol_name(inst).name.to_string())
+                    }
+                    _ => {
+                        let (fp, _) = lowerer.lower_operand(func, &mut insts, span)?;
+                        fn_ptr_vreg = Some(fp);
+                        None
+                    }
+                };
+                let mut lowered_args = Vec::new();
+                for arg in args {
+                    let arg_ty = lowerer.mono(arg.node.ty(body, tcx));
+                    match classify_type(tcx, arg_ty, span)? {
+                        LocalKind::Zst => {}
+                        LocalKind::Scalar(_) => {
+                            lowered_args.push(lowerer.lower_operand(&arg.node, &mut insts, span)?);
+                        }
+                        LocalKind::Stack(size) => {
+                            let ptr = lowerer
+                                .lower_stack_operand_ptr(&arg.node, size, &mut insts, span)?;
+                            lowered_args.push((ptr, IntKind::U16));
+                        }
+                    }
+                }
+                if !destination.projection.is_empty() {
+                    return Err(CodegenError::UnsupportedPlaceProjection {
+                        span,
+                        detail: "CallDest".to_string(),
+                    });
+                }
+                let dest_ty = lowerer.mono(destination.ty(body, tcx).ty);
+                let make_call_op = |lowerer: &mut MirLowerer<'_, 'tcx>, has_ret: bool| {
+                    if let Some(sym) = sym_opt {
+                        let sym_idx = lowerer.intern_sym(sym);
+                        Op::Call {
+                            sym_idx,
+                            args: lowered_args,
+                            has_ret,
+                        }
+                    } else {
+                        Op::CallIndirect {
+                            fn_ptr: fn_ptr_vreg.unwrap(),
+                            args: lowered_args,
+                            has_ret,
+                        }
+                    }
+                };
+                match classify_type(tcx, dest_ty, span)? {
+                    LocalKind::Zst => {
+                        lowerer.locals.insert(destination.local, (None, None));
+                        let op = make_call_op(&mut lowerer, false);
+                        insts.push(Inst {
+                            dst: None,
+                            kind: IntKind::U8,
+                            op,
+                        });
+                    }
+                    LocalKind::Scalar(dest_kind) => {
+                        let dst = if let Some(&(Some(canon), _)) =
+                            lowerer.locals.get(&destination.local)
+                        {
+                            canon
+                        } else {
+                            let d = lowerer.fresh_vreg();
+                            lowerer
+                                .locals
+                                .insert(destination.local, (Some(d), Some(dest_kind)));
+                            d
+                        };
+                        let op = make_call_op(&mut lowerer, true);
+                        insts.push(Inst {
+                            dst: Some(dst),
+                            kind: dest_kind,
+                            op,
+                        });
+                    }
+                    LocalKind::Stack(size) => {
+                        let ret_ptr = lowerer.fresh_vreg();
+                        let op = make_call_op(&mut lowerer, true);
+                        insts.push(Inst {
+                            dst: Some(ret_ptr),
+                            kind: IntKind::U16,
+                            op,
+                        });
+                        let slot_off = lowerer.alloc_local_stack(destination.local, span)?;
+                        let dst_addr = lowerer.fresh_vreg();
+                        insts.push(Inst {
+                            dst: Some(dst_addr),
+                            kind: IntKind::U16,
+                            op: Op::StackAddr { offset: slot_off },
+                        });
+                        insts.push(Inst {
+                            dst: None,
+                            kind: IntKind::U16,
+                            op: Op::MemCopy {
+                                dst: dst_addr,
+                                src: ret_ptr,
+                                size,
+                            },
+                        });
+                    }
+                }
+                match target {
+                    Some(next_bb) => Terminator::Goto {
+                        target: lowerer.block_id(*next_bb),
+                        args: Vec::new(),
+                    },
+                    None => Terminator::Return { ret: None },
+                }
+            }
+            TerminatorKind::Drop { target, .. }
+            | TerminatorKind::Assert { target, .. }
+            | TerminatorKind::FalseEdge {
+                real_target: target,
+                ..
+            }
+            | TerminatorKind::FalseUnwind {
+                real_target: target,
+                ..
+            } => Terminator::Goto {
+                target: lowerer.block_id(*target),
+                args: Vec::new(),
+            },
+            TerminatorKind::InlineAsm { targets, .. } => {
+                if let Some(target) = targets.first() {
+                    Terminator::Goto {
+                        target: lowerer.block_id(*target),
+                        args: Vec::new(),
+                    }
+                } else {
+                    Terminator::Return { ret: None }
+                }
+            }
+            TerminatorKind::Unreachable => Terminator::Return { ret: None },
+            other => {
+                let kind = match other {
+                    TerminatorKind::Yield { .. } => "Yield",
+                    TerminatorKind::CoroutineDrop => "CoroutineDrop",
+                    TerminatorKind::TailCall { .. } => "TailCall",
+                    _ => "other",
+                };
+                return Err(CodegenError::UnsupportedTerminator { span, kind });
+            }
+        };
+
+        lowerer.blocks.push(Block {
+            id,
+            params: if id.0 == 0 {
+                std::mem::take(&mut entry_params)
+            } else {
+                Vec::new()
+            },
+            insts,
+            term,
+        });
+    }
+
+    Ok(FuncIr {
+        symbol,
+        mir_text,
+        blocks: lowerer.blocks,
+        next_vreg: lowerer.next_vreg,
+        call_syms: lowerer.call_syms,
+        ret_kind,
+        local_stack_bytes: lowerer.local_stack_bytes,
+    })
+}

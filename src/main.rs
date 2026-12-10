@@ -32,9 +32,7 @@ enum CliCommand {
     Build(SourceArgs),
     Run(RunArgs),
     Frontend(CompileArgs),
-    Clif(CompileArgs),
     Asm(CompileArgs),
-    Lower(LowerArgs),
 }
 
 #[derive(Clone, Copy, ValueEnum, Default)]
@@ -105,12 +103,6 @@ struct CompileArgs {
     options: BuildOptions,
 }
 
-#[derive(Args)]
-struct LowerArgs {
-    input: PathBuf,
-    output: Option<PathBuf>,
-}
-
 fn main() -> ExitCode {
     match run() {
         Ok(()) => ExitCode::SUCCESS,
@@ -172,19 +164,6 @@ fn run() -> Result<()> {
                 args.options.alloc,
             )
         }
-        CliCommand::Clif(args) => {
-            let output = args
-                .output
-                .unwrap_or_else(|| default_output(&args.source, "clif"));
-            emit_code(
-                &root,
-                &args.source,
-                &output,
-                args.options.opt_level.as_str(),
-                args.options.alloc,
-                true,
-            )
-        }
         CliCommand::Asm(args) => {
             let output = args
                 .output
@@ -195,14 +174,7 @@ fn run() -> Result<()> {
                 &output,
                 args.options.opt_level.as_str(),
                 args.options.alloc,
-                false,
             )
-        }
-        CliCommand::Lower(args) => {
-            let output = args
-                .output
-                .unwrap_or_else(|| default_output(&args.input, "s"));
-            lower_clif(&root, &args.input, &output)
         }
     }
 }
@@ -245,11 +217,18 @@ fn rustc_command(root: &Path, opt_level: &str) -> Command {
         command.arg("--sysroot").arg(root.join("toolchain"));
         command
     } else {
-        Command::new(root.join("third_party/rustc_codegen_cranelift/target/release/sangoku-rustc"))
+        let mut command = Command::new("rustc");
+        command.arg(format!("+{TOOLCHAIN}"));
+        command
     };
     command
         .current_dir(root)
         .arg("-Zunstable-options")
+        .arg(format!(
+            "-Zcodegen-backend={}",
+            root.join("target/release/librustc_codegen_sm83.so")
+                .display()
+        ))
         .arg("--target")
         .arg(root.join("targets/lr35902.json"))
         .args([
@@ -277,36 +256,9 @@ fn build_compiler(root: &Path) -> Result<PathBuf> {
         Command::new("cargo")
             .current_dir(root)
             .arg(format!("+{TOOLCHAIN}"))
-            .args(["build", "--release", "--locked", "--manifest-path"])
-            .arg(root.join("third_party/rustc_codegen_cranelift/Cargo.toml")),
+            .args(["build", "--release", "-p", "rustc_codegen_sm83"]),
     )?;
-    Ok(root.join("third_party/rustc_codegen_cranelift/target/release/sangoku-rustc"))
-}
-
-fn lower_clif(root: &Path, input: &Path, output: &Path) -> Result<()> {
-    let input = absolute_path(input)?;
-    if !input.is_file() {
-        return Err(format!("CLIF input does not exist: {}", input.display()).into());
-    }
-    let mut command = if bundle::is_bundled(root) {
-        bundle::command(root, &root.join("toolchain/bin/sangoku-lower"))
-    } else {
-        let mut command = Command::new("cargo");
-        command.args(["run", "-q", "-p", "sangoku-lower", "--"]);
-        command
-    };
-    command.current_dir(root).arg(&input).arg("-");
-    let result = command
-        .stderr(Stdio::inherit())
-        .output()
-        .map_err(|error| Error::io(format!("could not run {command:?}"), error))?;
-    if !result.status.success() {
-        return Err(Error::CommandFailed {
-            command: format!("{command:?}"),
-            status: result.status,
-        });
-    }
-    write_output(output, result.stdout)
+    Ok(root.join("target/release/librustc_codegen_sm83.so"))
 }
 
 fn emit_code(
@@ -315,7 +267,6 @@ fn emit_code(
     output: &Path,
     opt_level: &str,
     alloc: bool,
-    clif_only: bool,
 ) -> Result<()> {
     let source = absolute_path(source)?;
     if !source.is_file() {
@@ -327,26 +278,18 @@ fn emit_code(
     let libraries = core_libraries(root, &compiler, opt_level)?;
     let console = console::libraries(root, &compiler, opt_level, &libraries)?;
     let mut command = rustc_command(root, opt_level);
-    if clif_only {
-        command.env("CG_CLIF_CLIF_ONLY", "1");
-    }
     run_command(
         command
             .arg("--edition=2024")
             .args(libraries.externs(if alloc { 4 } else { 2 }))
             .args(console.externs())
-            .arg(if clif_only {
-                "--emit=asm,llvm-ir"
-            } else {
-                "--emit=asm"
-            })
+            .arg("--emit=asm")
             .arg(&source)
             .arg("-o")
             .arg(artifacts.path().join("game.s")),
     )?;
-    let emitted = if clif_only { "game.ll" } else { "game.s" };
-    let contents = fs::read(artifacts.path().join(emitted))
-        .map_err(|error| Error::io(format!("backend did not write {emitted}"), error))?;
+    let contents = fs::read(artifacts.path().join("game.s"))
+        .map_err(|error| Error::io("backend did not write game.s", error))?;
     write_output(output, contents)
 }
 
@@ -447,18 +390,6 @@ fn build_rom(
             error,
         )
     })?;
-
-    let mut clif = rustc_command(root, opt_level);
-    clif.env("CG_CLIF_CLIF_ONLY", "1");
-    run_command(
-        clif.arg("--edition=2024")
-            .args(libraries.externs(if alloc { 4 } else { 2 }))
-            .args(console.externs())
-            .arg("--emit=asm,llvm-ir")
-            .arg(&source)
-            .arg("-o")
-            .arg(artifacts.path().join("game.s")),
-    )?;
 
     let mut command = rustc_command(root, opt_level);
     command.arg("--edition=2024");
