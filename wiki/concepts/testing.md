@@ -19,11 +19,6 @@ cargo nextest run --profile extensive --no-fail-fast
 Capture a baseline before changing the compiler, then compare a separate output
 directory after rebuilding the affected backend:
 
-```bash
-cargo run --example audit-optimizations -- --output build/optimizations/before
-cargo run --example audit-optimizations -- --output build/optimizations/after --baseline build/optimizations/before
-```
-
 Use repeated `--case` arguments to select `plane`, `upper`, `lower`, `iterator`,
 `range_search`, or `expansion_search`. The cases use volatile inputs and check
 bounded samples against host results, including NUL, casing expansions and

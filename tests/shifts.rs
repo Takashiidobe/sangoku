@@ -13,7 +13,7 @@ fn constant_candidates_match_host_and_preserve_frames() -> Result<()> {
                     count: Some(n),
                 };
                 for variant in ["lanes", "sdcc-speed"] {
-                    let b = shifts::build(&s, variant, None, None)?;
+                    let b = shifts::build(&s, variant, None)?;
                     for value in [1u32 << (width - 1), 0x12345678 & s.mask()] {
                         for mode in ["body", "call-live"] {
                             let r = shifts::run_case(&b, &s, value, n, mode, 0xD000, 0xA5)?;
@@ -36,7 +36,7 @@ fn variable_candidates_mask_counts_and_preserve_frames() -> Result<()> {
                 count: None,
             };
             for variant in ["loop", "byte-loop"] {
-                let b = shifts::build(&s, variant, None, None)?;
+                let b = shifts::build(&s, variant, None)?;
                 for count in [0, 8, (width + 1) as u8, 255] {
                     for value in [1u32 << (width - 1), 0x12345678 & s.mask()] {
                         for mode in ["body", "call-live"] {
@@ -61,7 +61,7 @@ fn pair_left_shift_and_state_independence() -> Result<()> {
             width: 16,
             count: Some(count),
         };
-        let b = shifts::build(&s, "pair", None, None)?;
+        let b = shifts::build(&s, "pair", None)?;
         for stack in [0xC900, 0xD002] {
             for poison in [0xA5] {
                 for value in [0xFEDC] {
@@ -85,7 +85,7 @@ fn variable_state_independence() -> Result<()> {
                 count: None,
             };
             for variant in ["loop", "byte-loop"] {
-                let b = shifts::build(&s, variant, None, None)?;
+                let b = shifts::build(&s, variant, None)?;
                 for stack in [0xC900, 0xD002] {
                     for poison in [0xA5] {
                         for count in [0, 255] {
@@ -115,7 +115,7 @@ fn inline_removes_call_and_return_overhead() -> Result<()> {
             width,
             count: Some(8),
         };
-        let b = shifts::build(&s, "bytes", None, None)?;
+        let b = shifts::build(&s, "bytes", None)?;
         let a = shifts::run_case(&b, &s, 0xDEADBEEF, 8, "call", 0xD000, 0x55)?;
         let c = shifts::run_case(&b, &s, 0xDEADBEEF, 8, "inline", 0xD000, 0x55)?;
         assert!(a.correct && c.correct);

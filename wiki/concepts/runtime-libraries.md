@@ -332,10 +332,6 @@ zero lengths without reading either buffer. Small equality loads remain inline.
 Use `cargo nextest run --no-fail-fast -E 'binary(memcmp)'` for bounded ABI and
 no_core Rust/CLIF call tests.
 
-The move/compare audit uses the promoted runtime files and the cached builtins
-assembly as a baseline. It builds the baseline only if that cache is missing.
-Run `cargo run --example audit-move-compare` to reproduce its comparison.
-
 ## Check changes
 
 For popcount changes, rebuild the backend once using the documented toolchain

@@ -10,13 +10,6 @@ cargo run -- build examples/heap.rs build/heap.gb --alloc --opt-level z
 Program fixtures live in `tests/fixtures/core/programs`; allocator fixtures live
 in `tests/fixtures/alloc` and require `--alloc`.
 
-Run `python3 tools/core_report.py --alloc --json` to compile the libraries and
-representative generic drivers to CLIF and probe LR35902 lowering. Use
-`--keep build/alloc-report` to retain CLIF and alloc compiler diagnostics. The
-[intrinsic audit](../intrinsics.md) records source-level intrinsic call routes
-and candidates for compact shared libcalls. Its broader matrix runs only in the
-extensive profile.
-
 The 2026-11-07 survey at opt-level 0 with immediate-abort panic reports:
 
 | Coverage                | Functions lowered | Failures |

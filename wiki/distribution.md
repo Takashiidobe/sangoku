@@ -5,15 +5,9 @@ shared libraries, runtime assembly, and precompiled target libraries. RGBDS
 remains an external requirement. Target libraries include `ufmt`, the serial
 console, and their host procedural macro dependency.
 
-From an already built checkout:
-
-```bash
-rustup target add x86_64-unknown-linux-musl
-python3 tools/bundle_toolchain.py
-```
-
-The output is `build/dist/sangoku`. Copy that file to another directory or
-machine with RGBDS installed, then use it directly:
+No script currently builds the bundle. Its output was `build/dist/sangoku`. Copy
+that file to another directory or machine with RGBDS installed, then use it
+directly:
 
 ```bash
 ./sangoku run game.rs

@@ -196,9 +196,6 @@ pub fn finish_runtime(report: &Value, output: Option<&Path>) -> Result<()> {
     Ok(())
 }
 pub fn run_args(tool: &str, args: &[String]) -> Result<()> {
-    if tool == "audit-shifts" {
-        return crate::shifts::main(args);
-    }
     if args.len() == 1 && (args[0] == "--help" || args[0] == "-h") {
         let flags = match tool {
             "audit-runtime" => {
@@ -207,23 +204,12 @@ pub fn run_args(tool: &str, args: &[String]) -> Result<()> {
             "audit-division" => {
                 "[--variant NAME] [--samples N] [--seed N] [--exhaustive8] [--output FILE] [--artifacts DIR] [--csv FILE]"
             }
-            "audit-popcount" => {
+            _ => {
                 "[--variant NAME] [--samples N] [--seed N] [--exhaustive16] [--output FILE] [--artifacts DIR] [--csv FILE]"
             }
-            "generate-popcount-baselines" => "--sdcc PATH [--output DIR]",
-            _ => "[--skip-build] [--exhaustive16] [--output DIR]",
         };
         println!("cargo run --example {tool} -- {flags}");
         return Ok(());
-    }
-    if [
-        "check-spills",
-        "check-popcount",
-        "generate-popcount-baselines",
-    ]
-    .contains(&tool)
-    {
-        return crate::compiler::run(tool, args);
     }
     if tool == "audit-runtime" {
         let a = Args::parse(args, &["helper", "lhs", "rhs", "output", "artifacts"], &[])?;

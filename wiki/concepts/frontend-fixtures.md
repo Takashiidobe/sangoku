@@ -40,10 +40,6 @@ check that the 128-bit result fits the original signed or unsigned width.
 
 Inspect mapped runtime symbols and their providers with:
 
-```bash
-python3 tools/core_report.py
-```
-
 The report checks the target backend's libcall mappings against runtime assembly
 and lowered compiler-builtins definitions. The tests also check that exported
 runtime entries select their runtime objects. Frontend math fallbacks such as

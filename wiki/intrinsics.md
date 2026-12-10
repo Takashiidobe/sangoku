@@ -4,11 +4,6 @@ Use this audit to choose shared libcalls for expensive Rust intrinsic paths. It
 records emitted calls at optimization level 0; successful lowering does not
 establish ROM linkability, size, or execution correctness.
 
-```bash
-python3 tools/intrinsics_audit.py --keep build/intrinsics-audit
-cargo nextest run --profile extensive --no-fail-fast --test intrinsics
-```
-
 The [baseline](../tests/coverage/intrinsics.tsv) covers signed and unsigned
 8/16/32/64/128-bit integers, 16-bit `usize`/`isize`, unsigned funnel shifts and
 carryless multiplication, `f16`/`f32`/`f64`/`f128`, and memory intrinsics. All
@@ -31,10 +26,6 @@ this matrix so normal test runs stay bounded.
 ## Intrinsics observed in core compilation
 
 Reproduce the whole-library and representative generic-driver survey with:
-
-```bash
-python3 tools/core_report.py --json --keep build/intrinsics-core-report
-```
 
 The 2026-11-08 survey lowers 3,184 core functions, 2,043 compiler-builtins
 functions, and 921 driver functions, with no lowering failures or undefined

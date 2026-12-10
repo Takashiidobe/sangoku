@@ -540,8 +540,6 @@ fn audit_cli_rejects_invalid_inputs() {
         ("audit-division", vec!["--samples", "0"]),
         ("audit-division", vec!["--variant", "invalid"]),
         ("audit-popcount", vec!["--exhaustive8"]),
-        ("check-spills", vec!["--unknown"]),
-        ("generate-popcount-baselines", vec![]),
     ] {
         assert!(
             support::cli::run_args(

@@ -42,12 +42,6 @@ The probes use upstream core's `optimize_for_size` feature and the standard
 The feature selects smaller upstream algorithms; the panic strategy avoids
 retaining panic-message formatting in these standalone measurements.
 
-Reproduce the bounded audit explicitly:
-
-```sh
-python3 tools/audit_formatting.py
-```
-
 Results and compiler/assembler/linker logs go in `build/formatting-audit`. See
 the [measured snapshot](../../tests/coverage/formatting-costs.json). Assembly
 text length is not ROM size: successful links report bytes from the linker map,

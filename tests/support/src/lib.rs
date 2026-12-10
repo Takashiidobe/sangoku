@@ -1,5 +1,4 @@
 pub mod cli;
-pub mod compiler;
 pub mod division;
 pub use sangoku::emu;
 pub mod harness;
@@ -40,5 +39,4 @@ pub fn number(v: &Value) -> u64 {
 }
 pub use serde_json;
 pub use tempfile;
-pub mod optimization;
 pub mod shifts;

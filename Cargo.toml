@@ -41,31 +41,3 @@ path = "tests/bin/audit_division.rs"
 [[example]]
 name = "audit-popcount"
 path = "tests/bin/audit_popcount.rs"
-
-[[example]]
-name = "check-spills"
-path = "tests/bin/check_spills.rs"
-
-[[example]]
-name = "check-popcount"
-path = "tests/bin/check_popcount.rs"
-
-[[example]]
-name = "generate-popcount-baselines"
-path = "tests/bin/generate_popcount_baselines.rs"
-
-[[example]]
-name = "audit-shifts"
-path = "tests/bin/audit_shifts.rs"
-
-[[example]]
-name = "audit-memory-inline"
-path = "tests/bin/audit_memory_inline.rs"
-
-[[example]]
-name = "audit-move-compare"
-path = "tests/bin/audit_move_compare.rs"
-
-[[example]]
-name = "audit-optimizations"
-path = "tests/bin/audit_optimizations.rs"

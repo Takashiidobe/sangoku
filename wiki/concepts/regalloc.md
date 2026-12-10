@@ -186,9 +186,5 @@ allocation and ownership scheme before they can replace stack slots safely.
 Reserving a scratch register would reduce the allocator's seven-byte register
 pool; this change uses existing liveness instead.
 
-Run `cargo run --example check-spills` to compare native emission with RGBDS and
-execute the accesses for live/dead H, L and A at short and large offsets. The
-default unknown-liveness path continues to preserve all scratch registers.
-
 Measured against the stored baseline: `pressure` shrinks from 66 to 64 bytes,
 `pressure16` from 182 to 178, and `sum_u16` from 117 to 115. No kernel grows.

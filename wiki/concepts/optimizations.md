@@ -55,9 +55,6 @@ SM83 stack-slot accesses now omit HL saves when physical-register liveness
 proves them unnecessary, including spills and reloads inserted by register
 allocation. Live HL values and any A scratch value remain preserved.
 
-`cargo run --example check-spills` checks native bytes against RGBDS and runs
-register-preservation and stack-pressure cases in the emulator.
-
 Small non-overlapping copies on 16-bit targets interleave loads and stores to
 reduce register pressure. Overlapping copies still load the complete source
 before storing. i32 comparisons compose native i16 comparisons, and scalar
