@@ -788,7 +788,13 @@ pub fn allocate(lowered: LoweredFunc) -> Result<AllocatedFn> {
                 }
                 MInst::ZExt { dst, src } => {
                     let s = state.ensure_in_reg8(*src, &Reg8::ALL, nu, &[])?;
-                    let d = state.alloc16(*dst, &[Reg16::BC, Reg16::DE, Reg16::HL], nu, &[])?;
+                    let forbid = match s {
+                        Reg8::B | Reg8::C => [Reg16::BC].as_slice(),
+                        Reg8::D | Reg8::E => [Reg16::DE].as_slice(),
+                        Reg8::H | Reg8::L => [Reg16::HL].as_slice(),
+                        Reg8::A => [].as_slice(),
+                    };
+                    let d = state.alloc16(*dst, &[Reg16::BC, Reg16::DE, Reg16::HL], nu, forbid)?;
                     if d.lo() != s {
                         state.ops.push(Sm83Op::LdR8R8(d.lo(), s));
                     }
@@ -796,11 +802,17 @@ pub fn allocate(lowered: LoweredFunc) -> Result<AllocatedFn> {
                 }
                 MInst::SExt { dst, src } => {
                     let s = state.ensure_in_reg8(*src, &[Reg8::A], nu, &[])?;
+                    let forbid = match s {
+                        Reg8::B | Reg8::C => [Reg16::BC].as_slice(),
+                        Reg8::D | Reg8::E => [Reg16::DE].as_slice(),
+                        Reg8::H | Reg8::L => [Reg16::HL].as_slice(),
+                        Reg8::A => [].as_slice(),
+                    };
+                    let d = state.alloc16(*dst, &[Reg16::BC, Reg16::DE, Reg16::HL], nu, forbid)?;
                     state.vacate8(Reg8::A)?;
                     if s != Reg8::A {
                         state.ops.push(Sm83Op::LdR8R8(Reg8::A, s));
                     }
-                    let d = state.alloc16(*dst, &[Reg16::BC, Reg16::DE, Reg16::HL], nu, &[])?;
                     state.ops.push(Sm83Op::LdR8R8(d.lo(), Reg8::A));
                     state.ops.push(Sm83Op::AddAR8(Reg8::A));
                     state.ops.push(Sm83Op::SbcAR8(Reg8::A));
@@ -1085,12 +1097,8 @@ pub fn allocate(lowered: LoweredFunc) -> Result<AllocatedFn> {
                         }
                         state.ops.push(Sm83Op::LdR8FromHl(d));
                     } else {
-                        let d = state.alloc16(
-                            *dst,
-                            &[Reg16::BC, Reg16::DE],
-                            nu,
-                            &[Reg16::HL, a],
-                        )?;
+                        let d =
+                            state.alloc16(*dst, &[Reg16::BC, Reg16::DE], nu, &[Reg16::HL, a])?;
                         if *offset != 0 {
                             state.vacate8(Reg8::A)?;
                         }
@@ -1214,200 +1222,10 @@ pub fn allocate(lowered: LoweredFunc) -> Result<AllocatedFn> {
                     });
                 }
                 MInst::Call { sym, args, dst } => {
-                    // Spill everything live across the call.
-                    let mut live_across: Vec<VReg> = nu
-                        .keys()
-                        .copied()
-                        .filter(|v| !args.iter().any(|(a, _)| a == v))
-                        .collect();
-                    live_across.sort_by_key(|v| v.0);
-                    for v in live_across {
-                        state.spill_reg_to_slot(v)?;
-                    }
-                    // Partition args into register args vs stack-pushed overflow args.
-                    let mut cursor = 0usize;
-                    let mut reg_args = Vec::new();
-                    let mut stack_args = Vec::new();
-                    for &(arg, bits) in args {
-                        if bits <= 8 {
-                            if cursor < 5 {
-                                let target = match cursor {
-                                    0 => Reg8::A,
-                                    1 => Reg8::B,
-                                    2 => Reg8::C,
-                                    3 => Reg8::D,
-                                    4 => Reg8::E,
-                                    _ => unreachable!(),
-                                };
-                                cursor += 1;
-                                reg_args.push((arg, bits, Some(target), None));
-                            } else {
-                                stack_args.push((arg, bits));
-                            }
-                        } else if cursor <= 2 {
-                            let target = match cursor {
-                                0 | 1 => {
-                                    cursor = 2;
-                                    Reg16::BC
-                                }
-                                2 => {
-                                    cursor = 4;
-                                    Reg16::DE
-                                }
-                                _ => unreachable!(),
-                            };
-                            reg_args.push((arg, bits, None, Some(target)));
-                        } else {
-                            stack_args.push((arg, bits));
-                        }
-                    }
-                    let mut pushed_bytes = 0i16;
-                    for &(arg, bits) in stack_args.iter().rev() {
-                        if bits <= 8 {
-                            let r = state.ensure_in_reg8(arg, &Reg8::GPRS, nu, &[])?;
-                            let pair = match r {
-                                Reg8::B | Reg8::C => Reg16::BC,
-                                Reg8::D | Reg8::E => Reg16::DE,
-                                Reg8::H | Reg8::L => Reg16::HL,
-                                Reg8::A => {
-                                    state.vacate8(Reg8::B)?;
-                                    state.ops.push(Sm83Op::LdR8R8(Reg8::B, Reg8::A));
-                                    Reg16::BC
-                                }
-                            };
-                            state.ops.push(Sm83Op::Push(pair));
-                        } else {
-                            let p = state.ensure_in_reg16(
-                                arg,
-                                &[Reg16::HL, Reg16::BC, Reg16::DE],
-                                nu,
-                                &[],
-                            )?;
-                            state.ops.push(Sm83Op::Push(p));
-                        }
-                        pushed_bytes += 2;
-                        state.sp_adjust += 2;
-                    }
-                    let mut placed8: Vec<Reg8> = Vec::new();
-                    let mut placed16: Vec<Reg16> = Vec::new();
-                    for &(arg, bits, r8, r16) in &reg_args {
-                        if bits <= 8 {
-                            let target = r8.unwrap();
-                            let cur = match state.locs.get(&arg).copied() {
-                                Some(Loc::R8(r)) if r == target => target,
-                                Some(Loc::R8(old)) if placed8.contains(&old) => {
-                                    state.vacate8(target)?;
-                                    state.ops.push(Sm83Op::LdR8R8(target, old));
-                                    state.occupant[target as usize] = Some(arg);
-                                    target
-                                }
-                                _ => {
-                                    let cur = state.ensure_in_reg8(arg, &[target], nu, &placed8)?;
-                                    if cur != target {
-                                        state.vacate8(target)?;
-                                        state.ops.push(Sm83Op::LdR8R8(target, cur));
-                                        state.set8(target, arg);
-                                    }
-                                    target
-                                }
-                            };
-                            let _ = cur;
-                            placed8.push(target);
-                            if matches!(target, Reg8::B | Reg8::C) && !placed16.contains(&Reg16::BC)
-                            {
-                                placed16.push(Reg16::BC);
-                            } else if matches!(target, Reg8::D | Reg8::E)
-                                && !placed16.contains(&Reg16::DE)
-                            {
-                                placed16.push(Reg16::DE);
-                            }
-                        } else {
-                            let target = r16.unwrap();
-                            match state.locs.get(&arg).copied() {
-                                Some(Loc::R16(p)) if p == target => {}
-                                Some(Loc::R16(old)) if placed16.contains(&old) => {
-                                    state.vacate16(target)?;
-                                    state.ops.push(Sm83Op::LdR8R8(target.lo(), old.lo()));
-                                    state.ops.push(Sm83Op::LdR8R8(target.hi(), old.hi()));
-                                    state.occupant[target.lo() as usize] = Some(arg);
-                                    state.occupant[target.hi() as usize] = Some(arg);
-                                }
-                                _ => {
-                                    let cur =
-                                        state.ensure_in_reg16(arg, &[target], nu, &placed16)?;
-                                    if cur != target {
-                                        state.vacate16(target)?;
-                                        state.ops.push(Sm83Op::LdR8R8(target.lo(), cur.lo()));
-                                        state.ops.push(Sm83Op::LdR8R8(target.hi(), cur.hi()));
-                                        state.set16(target, arg);
-                                    }
-                                }
-                            }
-                            placed16.push(target);
-                            placed8.push(target.lo());
-                            placed8.push(target.hi());
-                        }
-                    }
-                    state.occupant = [None; 7];
-                    state.ops.push(Sm83Op::Call(sym.clone()));
-                    if pushed_bytes > 0 {
-                        state.ops.push(Sm83Op::AddSp(pushed_bytes));
-                        state.sp_adjust = 0;
-                    }
-                    match dst {
-                        Some((d, bits)) if *bits <= 8 => {
-                            state.set8(Reg8::A, *d);
-                        }
-                        Some((d, _)) => {
-                            state.set16(Reg16::BC, *d);
-                        }
-                        None => {}
-                    }
+                    emit_call(&mut state, nu, None, args, dst, Sm83Op::Call(sym.clone()))?;
                 }
                 MInst::CallIndirect { fn_ptr, args, dst } => {
-                    let mut live_across: Vec<VReg> = nu
-                        .keys()
-                        .copied()
-                        .filter(|v| v != fn_ptr && !args.iter().any(|(a, _)| a == v))
-                        .collect();
-                    live_across.sort_by_key(|v| v.0);
-                    for v in live_across {
-                        state.spill_reg_to_slot(v)?;
-                    }
-                    let fp = state.ensure_in_reg16(*fn_ptr, &[Reg16::HL], nu, &[])?;
-                    if fp != Reg16::HL {
-                        state.vacate16(Reg16::HL)?;
-                        state.ops.push(Sm83Op::LdR8R8(Reg8::L, fp.lo()));
-                        state.ops.push(Sm83Op::LdR8R8(Reg8::H, fp.hi()));
-                    }
-                    for &(arg, bits) in args.iter().take(1) {
-                        if bits <= 8 {
-                            let r =
-                                state.ensure_in_reg8(arg, &[Reg8::A], nu, &[Reg8::H, Reg8::L])?;
-                            if r != Reg8::A {
-                                state.vacate8(Reg8::A)?;
-                                state.ops.push(Sm83Op::LdR8R8(Reg8::A, r));
-                            }
-                        } else {
-                            let p = state.ensure_in_reg16(arg, &[Reg16::BC], nu, &[Reg16::HL])?;
-                            if p != Reg16::BC {
-                                state.vacate16(Reg16::BC)?;
-                                state.ops.push(Sm83Op::LdR8R8(Reg8::C, p.lo()));
-                                state.ops.push(Sm83Op::LdR8R8(Reg8::B, p.hi()));
-                            }
-                        }
-                    }
-                    state.occupant = [None; 7];
-                    state.ops.push(Sm83Op::CallHl);
-                    match dst {
-                        Some((d, bits)) if *bits <= 8 => {
-                            state.set8(Reg8::A, *d);
-                        }
-                        Some((d, _)) => {
-                            state.set16(Reg16::BC, *d);
-                        }
-                        None => {}
-                    }
+                    emit_call(&mut state, nu, Some(*fn_ptr), args, dst, Sm83Op::CallHl)?;
                 }
                 MInst::Jump { target } => {
                     state.flush_all_live(&live_out[b_idx])?;
@@ -1474,7 +1292,7 @@ pub fn allocate(lowered: LoweredFunc) -> Result<AllocatedFn> {
             }
         }
 
-        body_ops.extend(state.ops.drain(..));
+        body_ops.append(&mut state.ops);
     }
 
     let frame_bytes = state.next_spill as i16;
@@ -1502,4 +1320,174 @@ pub fn allocate(lowered: LoweredFunc) -> Result<AllocatedFn> {
         symbol: lowered.symbol,
         ops,
     })
+}
+
+fn emit_call(
+    state: &mut AllocState,
+    nu: &HashMap<VReg, usize>,
+    fn_ptr: Option<VReg>,
+    args: &[(VReg, u8)],
+    dst: &Option<(VReg, u8)>,
+    call_op: Sm83Op,
+) -> Result<()> {
+    // Spill everything live across the call, including args/fn_ptr if they are
+    // also used after the call, so their spill slots hold up-to-date values.
+    let mut live_across: Vec<VReg> = nu.keys().copied().collect();
+    live_across.sort_by_key(|v| v.0);
+    for &v in &live_across {
+        state.spill_reg_to_slot(v)?;
+    }
+
+    // Partition args into register args vs stack-pushed overflow args.
+    let mut cursor = 0usize;
+    let mut reg_args = Vec::new();
+    let mut stack_args = Vec::new();
+    for &(arg, bits) in args {
+        if bits <= 8 {
+            if cursor < 5 {
+                let target = match cursor {
+                    0 => Reg8::A,
+                    1 => Reg8::B,
+                    2 => Reg8::C,
+                    3 => Reg8::D,
+                    4 => Reg8::E,
+                    _ => unreachable!(),
+                };
+                cursor += 1;
+                reg_args.push((arg, bits, Some(target), None));
+            } else {
+                stack_args.push((arg, bits));
+            }
+        } else if cursor <= 2 {
+            let target = match cursor {
+                0 | 1 => {
+                    cursor = 2;
+                    Reg16::BC
+                }
+                2 => {
+                    cursor = 4;
+                    Reg16::DE
+                }
+                _ => unreachable!(),
+            };
+            reg_args.push((arg, bits, None, Some(target)));
+        } else {
+            stack_args.push((arg, bits));
+        }
+    }
+
+    let mut pushed_bytes = 0i16;
+    for &(arg, bits) in stack_args.iter().rev() {
+        if bits <= 8 {
+            let r = state.ensure_in_reg8(arg, &Reg8::GPRS, nu, &[])?;
+            let pair = match r {
+                Reg8::B | Reg8::C => Reg16::BC,
+                Reg8::D | Reg8::E => Reg16::DE,
+                Reg8::H | Reg8::L => Reg16::HL,
+                Reg8::A => {
+                    state.vacate8(Reg8::B)?;
+                    state.ops.push(Sm83Op::LdR8R8(Reg8::B, Reg8::A));
+                    Reg16::BC
+                }
+            };
+            state.ops.push(Sm83Op::Push(pair));
+        } else {
+            let p = state.ensure_in_reg16(arg, &[Reg16::HL, Reg16::BC, Reg16::DE], nu, &[])?;
+            state.ops.push(Sm83Op::Push(p));
+        }
+        pushed_bytes += 2;
+        state.sp_adjust += 2;
+    }
+
+    let mut placed8: Vec<Reg8> = Vec::new();
+    let mut placed16: Vec<Reg16> = Vec::new();
+    if let Some(fp_vreg) = fn_ptr {
+        // Load fn_ptr into HL before reg_args so load_slot_into16(_, HL) can freely use A.
+        let fp = state.ensure_in_reg16(fp_vreg, &[Reg16::HL], nu, &[])?;
+        if fp != Reg16::HL {
+            state.vacate16(Reg16::HL)?;
+            state.ops.push(Sm83Op::LdR8R8(Reg8::L, fp.lo()));
+            state.ops.push(Sm83Op::LdR8R8(Reg8::H, fp.hi()));
+            state.set16(Reg16::HL, fp_vreg);
+        }
+        placed8.push(Reg8::H);
+        placed8.push(Reg8::L);
+        placed16.push(Reg16::HL);
+    }
+
+    for &(arg, bits, r8, r16) in &reg_args {
+        if bits <= 8 {
+            let target = r8.unwrap();
+            match state.locs.get(&arg).copied() {
+                Some(Loc::R8(r)) if r == target => {}
+                Some(Loc::R8(old)) if placed8.contains(&old) => {
+                    state.vacate8(target)?;
+                    state.ops.push(Sm83Op::LdR8R8(target, old));
+                    state.occupant[target as usize] = Some(arg);
+                }
+                _ => {
+                    let cur = state.ensure_in_reg8(arg, &[target], nu, &placed8)?;
+                    if cur != target {
+                        state.vacate8(target)?;
+                        state.ops.push(Sm83Op::LdR8R8(target, cur));
+                        state.set8(target, arg);
+                    }
+                }
+            }
+            placed8.push(target);
+            if matches!(target, Reg8::B | Reg8::C) && !placed16.contains(&Reg16::BC) {
+                placed16.push(Reg16::BC);
+            } else if matches!(target, Reg8::D | Reg8::E) && !placed16.contains(&Reg16::DE) {
+                placed16.push(Reg16::DE);
+            }
+        } else {
+            let target = r16.unwrap();
+            match state.locs.get(&arg).copied() {
+                Some(Loc::R16(p)) if p == target => {}
+                Some(Loc::R16(old)) if placed16.contains(&old) => {
+                    state.vacate16(target)?;
+                    state.ops.push(Sm83Op::LdR8R8(target.lo(), old.lo()));
+                    state.ops.push(Sm83Op::LdR8R8(target.hi(), old.hi()));
+                    state.occupant[target.lo() as usize] = Some(arg);
+                    state.occupant[target.hi() as usize] = Some(arg);
+                }
+                _ => {
+                    let cur = state.ensure_in_reg16(arg, &[target], nu, &placed16)?;
+                    if cur != target {
+                        state.vacate16(target)?;
+                        state.ops.push(Sm83Op::LdR8R8(target.lo(), cur.lo()));
+                        state.ops.push(Sm83Op::LdR8R8(target.hi(), cur.hi()));
+                        state.set16(target, arg);
+                    }
+                }
+            }
+            placed16.push(target);
+            placed8.push(target.lo());
+            placed8.push(target.hi());
+        }
+    }
+
+    state.occupant = [None; 7];
+    state.locs.retain(|_, loc| matches!(loc, Loc::Spill(_)));
+    for &v in &live_across {
+        if let Some(&slot) = state.spill_slots.get(&v) {
+            state.locs.insert(v, Loc::Spill(slot));
+        }
+    }
+
+    state.ops.push(call_op);
+    if pushed_bytes > 0 {
+        state.ops.push(Sm83Op::AddSp(pushed_bytes));
+        state.sp_adjust = 0;
+    }
+    match dst {
+        Some((d, bits)) if *bits <= 8 => {
+            state.set8(Reg8::A, *d);
+        }
+        Some((d, _)) => {
+            state.set16(Reg16::BC, *d);
+        }
+        None => {}
+    }
+    Ok(())
 }

@@ -1153,10 +1153,19 @@ impl<'a, 'tcx> MirLowerer<'a, 'tcx> {
             }
             Rvalue::UnaryOp(unop, op) => match unop {
                 UnOp::Neg | UnOp::Not => {
+                    let op_ty = self.mono(op.ty(&self.body.local_decls, self.tcx));
                     let (src, kind) = self.lower_operand(op, insts, span)?;
                     let dst = self.fresh_vreg();
                     let op = if matches!(unop, UnOp::Neg) {
                         Op::Neg(src)
+                    } else if op_ty.is_bool() {
+                        let one = self.fresh_vreg();
+                        insts.push(Inst {
+                            dst: Some(one),
+                            kind,
+                            op: Op::Const(1),
+                        });
+                        Op::Xor(src, one)
                     } else {
                         Op::Not(src)
                     };
@@ -1628,6 +1637,88 @@ pub fn lower_mir<'tcx>(
     for (idx, arg) in body.args_iter().enumerate() {
         let ty = lowerer.mono(body.local_decls[arg].ty);
         let span = body.local_decls[arg].source_info.span;
+        if body.spread_arg == Some(arg)
+            && let TyKind::Tuple(fields) = ty.kind()
+        {
+            match classify_type(tcx, ty, span)? {
+                LocalKind::Zst => {
+                    lowerer.locals.insert(arg, (None, None));
+                }
+                LocalKind::Scalar(_) => {
+                    unreachable!("tuples are never classified as scalar")
+                }
+                LocalKind::Stack(_) => {
+                    let layout = tcx
+                        .layout_of(
+                            rustc_middle::ty::TypingEnv::fully_monomorphized().as_query_input(ty),
+                        )
+                        .map_err(|_| CodegenError::UnsupportedType {
+                            span,
+                            ty: rustc_middle::ty::print::with_no_trimmed_paths!(ty.to_string()),
+                        })?;
+                    let slot_off = lowerer.alloc_local_stack(arg, span)?;
+                    let dst_addr = lowerer.fresh_vreg();
+                    entry_insts.push(Inst {
+                        dst: Some(dst_addr),
+                        kind: IntKind::U16,
+                        op: Op::StackAddr { offset: slot_off },
+                    });
+                    for (field_idx, field_ty) in fields.iter().enumerate() {
+                        let field_ty = lowerer.mono(field_ty);
+                        let field_off = layout.fields.offset(field_idx).bytes() as u16;
+                        match classify_type(tcx, field_ty, span)? {
+                            LocalKind::Zst => {}
+                            LocalKind::Scalar(kind) => {
+                                let vreg = lowerer.fresh_vreg();
+                                entry_params.push((vreg, kind));
+                                entry_insts.push(Inst {
+                                    dst: None,
+                                    kind,
+                                    op: Op::Store {
+                                        addr: dst_addr,
+                                        offset: field_off as i16,
+                                        val: vreg,
+                                        bits: kind.bits,
+                                    },
+                                });
+                            }
+                            LocalKind::Stack(fsize) => {
+                                let arg_ptr = lowerer.fresh_vreg();
+                                entry_params.push((arg_ptr, IntKind::U16));
+                                let field_dst = if field_off == 0 {
+                                    dst_addr
+                                } else {
+                                    let off_v = lowerer.fresh_vreg();
+                                    entry_insts.push(Inst {
+                                        dst: Some(off_v),
+                                        kind: IntKind::U16,
+                                        op: Op::Const(field_off),
+                                    });
+                                    let p = lowerer.fresh_vreg();
+                                    entry_insts.push(Inst {
+                                        dst: Some(p),
+                                        kind: IntKind::U16,
+                                        op: Op::Add(dst_addr, off_v),
+                                    });
+                                    p
+                                };
+                                entry_insts.push(Inst {
+                                    dst: None,
+                                    kind: IntKind::U16,
+                                    op: Op::MemCopy {
+                                        dst: field_dst,
+                                        src: arg_ptr,
+                                        size: fsize,
+                                    },
+                                });
+                            }
+                        }
+                    }
+                }
+            }
+            let _ = idx;
+            continue;
+        }
         match classify_type(tcx, ty, span)? {
             LocalKind::Zst => {
                 lowerer.locals.insert(arg, (None, None));
@@ -2771,7 +2862,8 @@ pub fn lower_mir<'tcx>(
                             let dest_ty = lowerer.mono(destination.ty(body, tcx).ty);
                             if let LocalKind::Scalar(dest_kind) = classify_type(tcx, dest_ty, span)?
                             {
-                                let dst = lowerer.target_vreg_for_local(destination.local, dest_kind);
+                                let dst =
+                                    lowerer.target_vreg_for_local(destination.local, dest_kind);
                                 insts.push(Inst {
                                     dst: Some(dst),
                                     kind: dest_kind,
@@ -3159,9 +3251,87 @@ pub fn lower_mir<'tcx>(
                     handled_intrinsic = true;
                 }
                 if !handled_intrinsic {
+                    let is_rust_call = match callee_ty.kind() {
+                        TyKind::FnDef(..) | TyKind::FnPtr(..) => {
+                            callee_ty.fn_sig(tcx).abi() == rustc_abi::ExternAbi::RustCall
+                        }
+                        _ => false,
+                    };
                     let mut lowered_args = Vec::new();
-                    for arg in args {
+                    let spread_idx = if is_rust_call && !args.is_empty() {
+                        Some(args.len() - 1)
+                    } else {
+                        None
+                    };
+                    for (arg_idx, arg) in args.iter().enumerate() {
                         let arg_ty = lowerer.mono(arg.node.ty(body, tcx));
+                        if spread_idx == Some(arg_idx)
+                            && let TyKind::Tuple(fields) = arg_ty.kind()
+                        {
+                            match classify_type(tcx, arg_ty, span)? {
+                                LocalKind::Zst => {}
+                                LocalKind::Scalar(_) => {
+                                    unreachable!("tuples are never classified as scalar")
+                                }
+                                LocalKind::Stack(size) => {
+                                    let tuple_ptr = lowerer.lower_stack_operand_ptr(
+                                        &arg.node, size, &mut insts, span,
+                                    )?;
+                                    let layout = tcx
+                                        .layout_of(
+                                            rustc_middle::ty::TypingEnv::fully_monomorphized()
+                                                .as_query_input(arg_ty),
+                                        )
+                                        .map_err(|_| CodegenError::UnsupportedType {
+                                            span,
+                                            ty: rustc_middle::ty::print::with_no_trimmed_paths!(
+                                                arg_ty.to_string()
+                                            ),
+                                        })?;
+                                    for (field_idx, field_ty) in fields.iter().enumerate() {
+                                        let field_ty = lowerer.mono(field_ty);
+                                        let field_off =
+                                            layout.fields.offset(field_idx).bytes() as u16;
+                                        match classify_type(tcx, field_ty, span)? {
+                                            LocalKind::Zst => {}
+                                            LocalKind::Scalar(kind) => {
+                                                let v = lowerer.fresh_vreg();
+                                                insts.push(Inst {
+                                                    dst: Some(v),
+                                                    kind,
+                                                    op: Op::Load {
+                                                        addr: tuple_ptr,
+                                                        offset: field_off as i16,
+                                                    },
+                                                });
+                                                lowered_args.push((v, kind));
+                                            }
+                                            LocalKind::Stack(_) => {
+                                                let ptr = if field_off == 0 {
+                                                    tuple_ptr
+                                                } else {
+                                                    let off_v = lowerer.fresh_vreg();
+                                                    insts.push(Inst {
+                                                        dst: Some(off_v),
+                                                        kind: IntKind::U16,
+                                                        op: Op::Const(field_off),
+                                                    });
+                                                    let p = lowerer.fresh_vreg();
+                                                    insts.push(Inst {
+                                                        dst: Some(p),
+                                                        kind: IntKind::U16,
+                                                        op: Op::Add(tuple_ptr, off_v),
+                                                    });
+                                                    p
+                                                };
+                                                lowered_args.push((ptr, IntKind::U16));
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                            continue;
+                        }
                         match classify_type(tcx, arg_ty, span)? {
                             LocalKind::Zst => {}
                             LocalKind::Scalar(_) => {
