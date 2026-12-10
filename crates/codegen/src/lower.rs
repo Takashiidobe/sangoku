@@ -152,6 +152,7 @@ pub struct LoweredFunc {
 }
 
 pub fn lower_func(func: &FuncIr) -> Result<LoweredFunc> {
+    let mut next_vreg = func.next_vreg;
     let mut vreg_bits = HashMap::new();
     let mut bb_index: HashMap<BlockId, usize> = HashMap::new();
     for (idx, bb) in func.blocks.iter().enumerate() {
@@ -327,12 +328,35 @@ pub fn lower_func(func: &FuncIr) -> Result<LoweredFunc> {
                 } => {
                     if let Some(dst) = inst.dst {
                         let cmp_bits = vreg_bits.get(lhs).copied().unwrap_or(8);
+                        let (mut lhs, mut rhs) = (*lhs, *rhs);
+                        if *signed && !matches!(cond, CmpCond::Eq | CmpCond::Ne) {
+                            let mut fresh = || {
+                                next_vreg += 1;
+                                vreg_bits.insert(VReg(next_vreg - 1), cmp_bits);
+                                VReg(next_vreg - 1)
+                            };
+                            let (sign, flipped_lhs, flipped_rhs) = (fresh(), fresh(), fresh());
+                            insts.push(MInst::LoadImm {
+                                dst: sign,
+                                imm: 1 << (cmp_bits - 1),
+                                bits: cmp_bits,
+                            });
+                            for (dst, src) in [(flipped_lhs, lhs), (flipped_rhs, rhs)] {
+                                insts.push(MInst::Xor {
+                                    dst,
+                                    lhs: src,
+                                    rhs: sign,
+                                    bits: cmp_bits,
+                                });
+                            }
+                            (lhs, rhs) = (flipped_lhs, flipped_rhs);
+                        }
                         insts.push(MInst::Cmp {
                             dst,
                             cond: *cond,
                             signed: *signed,
-                            lhs: *lhs,
-                            rhs: *rhs,
+                            lhs,
+                            rhs,
                             bits: cmp_bits,
                         });
                     }
