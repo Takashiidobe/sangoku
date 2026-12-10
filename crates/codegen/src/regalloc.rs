@@ -326,18 +326,13 @@ impl<'a> AllocState<'a> {
             Loc::Spill(s) => return Ok(s),
             Loc::R8(r) => {
                 if r == Reg8::H || r == Reg8::L {
-                    // Save HL via A if needed, or push/pop HL.
-                    let need_a = !self.is_free8(Reg8::A);
-                    if need_a {
-                        self.ops.push(Sm83Op::Push(Reg16::HL));
-                    }
-                    self.ops.push(Sm83Op::LdR8R8(Reg8::A, r));
-                    self.ops
-                        .push(Sm83Op::LdHlSp(if need_a { adj_slot + 2 } else { adj_slot }));
-                    self.ops.push(Sm83Op::LdHlFromR8(Reg8::A));
-                    if need_a {
-                        self.ops.push(Sm83Op::Pop(Reg16::HL));
-                    }
+                    self.ops.push(Sm83Op::Push(Reg16::HL));
+                    self.ops.push(Sm83Op::Push(Reg16::DE));
+                    self.ops.push(Sm83Op::LdR8R8(Reg8::E, r));
+                    self.ops.push(Sm83Op::LdHlSp(adj_slot + 4));
+                    self.ops.push(Sm83Op::LdHlFromR8(Reg8::E));
+                    self.ops.push(Sm83Op::Pop(Reg16::DE));
+                    self.ops.push(Sm83Op::Pop(Reg16::HL));
                 } else {
                     let hl_live = !self.is_free16(Reg16::HL);
                     if hl_live {
@@ -370,14 +365,16 @@ impl<'a> AllocState<'a> {
                         self.ops.push(Sm83Op::IncHl);
                         self.ops.push(Sm83Op::LdHlFromR8(free_p.hi()));
                     } else {
-                        self.ops.push(Sm83Op::Push(Reg16::HL));
-                        self.ops.push(Sm83Op::LdR8R8(Reg8::A, Reg8::L));
+                        self.ops.push(Sm83Op::Push(Reg16::DE));
+                        self.ops.push(Sm83Op::LdR8R8(Reg8::E, lo));
+                        self.ops.push(Sm83Op::LdR8R8(Reg8::D, hi));
                         self.ops.push(Sm83Op::LdHlSp(adj_slot + 2));
-                        self.ops.push(Sm83Op::LdHlFromR8(Reg8::A));
-                        self.ops.push(Sm83Op::Pop(Reg16::HL));
-                        self.ops.push(Sm83Op::LdR8R8(Reg8::A, Reg8::H));
-                        self.ops.push(Sm83Op::LdHlSp(adj_slot + 1));
-                        self.ops.push(Sm83Op::LdHlFromR8(Reg8::A));
+                        self.ops.push(Sm83Op::LdHlFromR8(Reg8::E));
+                        self.ops.push(Sm83Op::IncHl);
+                        self.ops.push(Sm83Op::LdHlFromR8(Reg8::D));
+                        self.ops.push(Sm83Op::LdR8R8(Reg8::L, Reg8::E));
+                        self.ops.push(Sm83Op::LdR8R8(Reg8::H, Reg8::D));
+                        self.ops.push(Sm83Op::Pop(Reg16::DE));
                     }
                 } else {
                     let hl_live = !self.is_free16(Reg16::HL);
@@ -405,7 +402,22 @@ impl<'a> AllocState<'a> {
 
     fn load_slot_into8(&mut self, slot: u16, r: Reg8) {
         let adj_slot = slot + self.sp_adjust;
-        let hl_live = !self.is_free16(Reg16::HL) && r != Reg8::H && r != Reg8::L;
+        let other_half = match r {
+            Reg8::H => Some(Reg8::L),
+            Reg8::L => Some(Reg8::H),
+            _ => None,
+        };
+        if let Some(keep) = other_half {
+            self.ops.push(Sm83Op::Push(Reg16::DE));
+            self.ops.push(Sm83Op::LdR8R8(Reg8::E, keep));
+            self.ops.push(Sm83Op::LdHlSp(adj_slot + 2));
+            self.ops.push(Sm83Op::LdR8FromHl(Reg8::D));
+            self.ops.push(Sm83Op::LdR8R8(keep, Reg8::E));
+            self.ops.push(Sm83Op::LdR8R8(r, Reg8::D));
+            self.ops.push(Sm83Op::Pop(Reg16::DE));
+            return;
+        }
+        let hl_live = !self.is_free16(Reg16::HL);
         if hl_live {
             self.ops.push(Sm83Op::Push(Reg16::HL));
         }
@@ -423,12 +435,14 @@ impl<'a> AllocState<'a> {
     fn load_slot_into16(&mut self, slot: u16, p: Reg16) {
         let adj_slot = slot + self.sp_adjust;
         if p == Reg16::HL {
-            // Load via A into H/L? Better: ld hl, sp+slot; ld a, [hl]; inc hl; ld h, [hl]; ld l, a!
-            self.ops.push(Sm83Op::LdHlSp(adj_slot));
-            self.ops.push(Sm83Op::LdR8FromHl(Reg8::A));
+            self.ops.push(Sm83Op::Push(Reg16::DE));
+            self.ops.push(Sm83Op::LdHlSp(adj_slot + 2));
+            self.ops.push(Sm83Op::LdR8FromHl(Reg8::E));
             self.ops.push(Sm83Op::IncHl);
-            self.ops.push(Sm83Op::LdR8FromHl(Reg8::H));
-            self.ops.push(Sm83Op::LdR8R8(Reg8::L, Reg8::A));
+            self.ops.push(Sm83Op::LdR8FromHl(Reg8::D));
+            self.ops.push(Sm83Op::LdR8R8(Reg8::L, Reg8::E));
+            self.ops.push(Sm83Op::LdR8R8(Reg8::H, Reg8::D));
+            self.ops.push(Sm83Op::Pop(Reg16::DE));
         } else {
             let hl_live = !self.is_free16(Reg16::HL);
             if hl_live {
@@ -607,6 +621,16 @@ impl<'a> AllocState<'a> {
     fn vacate8(&mut self, r: Reg8) -> Result<()> {
         if let Some(v) = self.occupant[r as usize] {
             self.spill_reg_to_slot(v)?;
+        }
+        Ok(())
+    }
+
+    fn move_to_a(&mut self, from: Reg8, v: VReg, next_use: &HashMap<VReg, usize>) -> Result<()> {
+        if from != Reg8::A || next_use.contains_key(&v) {
+            self.vacate8(Reg8::A)?;
+        }
+        if from != Reg8::A {
+            self.ops.push(Sm83Op::LdR8R8(Reg8::A, from));
         }
         Ok(())
     }
@@ -849,10 +873,7 @@ pub fn allocate(lowered: LoweredFunc) -> Result<AllocatedFn> {
                 }
                 MInst::Neg { dst, src } => {
                     let s = state.ensure_in_reg8(*src, &Reg8::ALL, nu, &[])?;
-                    if s != Reg8::A {
-                        state.vacate8(Reg8::A)?;
-                        state.ops.push(Sm83Op::LdR8R8(Reg8::A, s));
-                    }
+                    state.move_to_a(s, *src, nu)?;
                     state.ops.push(Sm83Op::Cpl);
                     state.ops.push(Sm83Op::IncA);
                     let d = state.alloc8(*dst, &[Reg8::A, Reg8::B, Reg8::C], nu, &[])?;
@@ -863,10 +884,7 @@ pub fn allocate(lowered: LoweredFunc) -> Result<AllocatedFn> {
                 MInst::Not { dst, src, bits } => {
                     if *bits <= 8 {
                         let s = state.ensure_in_reg8(*src, &Reg8::ALL, nu, &[])?;
-                        if s != Reg8::A {
-                            state.vacate8(Reg8::A)?;
-                            state.ops.push(Sm83Op::LdR8R8(Reg8::A, s));
-                        }
+                        state.move_to_a(s, *src, nu)?;
                         state.ops.push(Sm83Op::Cpl);
                         let d = state.alloc8(*dst, &[Reg8::A, Reg8::B, Reg8::C], nu, &[])?;
                         if d != Reg8::A {
@@ -917,10 +935,7 @@ pub fn allocate(lowered: LoweredFunc) -> Result<AllocatedFn> {
                     if *bits <= 8 {
                         let r = state.ensure_in_reg8(*rhs, &Reg8::GPRS, nu, &[Reg8::A])?;
                         let l = state.ensure_in_reg8(*lhs, &[Reg8::A], nu, &[r])?;
-                        if l != Reg8::A {
-                            state.vacate8(Reg8::A)?;
-                            state.ops.push(Sm83Op::LdR8R8(Reg8::A, l));
-                        }
+                        state.move_to_a(l, *lhs, nu)?;
                         match inst {
                             MInst::Add { .. } => state.ops.push(Sm83Op::AddAR8(r)),
                             MInst::Sub { .. } => state.ops.push(Sm83Op::SubR8(r)),

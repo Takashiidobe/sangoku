@@ -1042,6 +1042,60 @@ impl<'a, 'tcx> MirLowerer<'a, 'tcx> {
         }
     }
 
+    fn lower_mul_overflow(
+        &mut self,
+        (res, ovf): (VReg, VReg),
+        (lhs, rhs): (VReg, VReg),
+        kind: IntKind,
+        insts: &mut Vec<Inst>,
+    ) {
+        let mut push = |dst, kind, op| {
+            insts.push(Inst {
+                dst: Some(dst),
+                kind,
+                op,
+            })
+        };
+        let call = |this: &mut Self, name: &str, args| Op::Call {
+            sym_idx: this.intern_sym(name.to_string()),
+            args,
+            has_ret: true,
+        };
+        if kind.bits <= 8 {
+            let (wide_kind, extend): (_, fn(VReg) -> Op) = if kind.signed {
+                (IntKind::I16, Op::SExt)
+            } else {
+                (IntKind::U16, Op::ZExt)
+            };
+            let [l, r, wide, back] = std::array::from_fn(|_| self.fresh_vreg());
+            push(l, wide_kind, extend(lhs));
+            push(r, wide_kind, extend(rhs));
+            let args = vec![(l, wide_kind), (r, wide_kind)];
+            push(wide, wide_kind, call(self, "__gbc_mul16", args));
+            push(res, kind, Op::Copy(wide));
+            push(back, wide_kind, extend(res));
+            push(
+                ovf,
+                IntKind::BOOL,
+                Op::Cmp {
+                    cond: CmpCond::Ne,
+                    signed: false,
+                    lhs: wide,
+                    rhs: back,
+                },
+            );
+        } else {
+            let args = vec![(lhs, kind), (rhs, kind)];
+            push(res, kind, call(self, "__gbc_mul16", args.clone()));
+            let check = if kind.signed {
+                "__gbc_smul16_overflows"
+            } else {
+                "__gbc_umul16_overflows"
+            };
+            push(ovf, IntKind::BOOL, call(self, check, args));
+        }
+    }
+
     fn lower_discriminant(
         &mut self,
         place: &Place<'tcx>,
@@ -1110,12 +1164,17 @@ impl<'a, 'tcx> MirLowerer<'a, 'tcx> {
                                 offset: tag_off,
                             },
                         });
+                        let read_tag = || match tag.primitive() {
+                            _ if discr_kind.bits <= tag_kind.bits => Op::Copy(raw_tag),
+                            rustc_abi::Primitive::Int(_, true) => Op::SExt(raw_tag),
+                            _ => Op::ZExt(raw_tag),
+                        };
                         match tag_encoding {
                             rustc_abi::TagEncoding::Direct => {
                                 insts.push(Inst {
                                     dst: Some(dst),
                                     kind: discr_kind,
-                                    op: Op::Copy(raw_tag),
+                                    op: read_tag(),
                                 });
                             }
                             rustc_abi::TagEncoding::Niche {
@@ -1163,14 +1222,14 @@ impl<'a, 'tcx> MirLowerer<'a, 'tcx> {
                                         insts.push(Inst {
                                             dst: Some(dst),
                                             kind: discr_kind,
-                                            op: Op::Copy(raw_tag),
+                                            op: read_tag(),
                                         });
                                     }
                                 } else {
                                     insts.push(Inst {
                                         dst: Some(dst),
                                         kind: discr_kind,
-                                        op: Op::Copy(raw_tag),
+                                        op: read_tag(),
                                     });
                                 }
                             }
@@ -2464,26 +2523,12 @@ pub fn lower_mir<'tcx>(
                                         let res = lowerer.fresh_vreg();
                                         let ovf = lowerer.fresh_vreg();
                                         if matches!(binop, BinOp::MulWithOverflow) {
-                                            let mul_sym =
-                                                lowerer.intern_sym(if op_kind.bits <= 8 {
-                                                    "__gbc_mul8".to_string()
-                                                } else {
-                                                    "__gbc_mul16".to_string()
-                                                });
-                                            insts.push(Inst {
-                                                dst: Some(res),
-                                                kind: op_kind,
-                                                op: Op::Call {
-                                                    sym_idx: mul_sym,
-                                                    args: vec![(lv, op_kind), (rv, op_kind)],
-                                                    has_ret: true,
-                                                },
-                                            });
-                                            insts.push(Inst {
-                                                dst: Some(ovf),
-                                                kind: IntKind::BOOL,
-                                                op: Op::Const(0),
-                                            });
+                                            lowerer.lower_mul_overflow(
+                                                (res, ovf),
+                                                (lv, rv),
+                                                op_kind,
+                                                &mut insts,
+                                            );
                                         } else {
                                             let res_op = if matches!(binop, BinOp::AddWithOverflow)
                                             {
