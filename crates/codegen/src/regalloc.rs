@@ -84,6 +84,25 @@ enum Loc {
     Spill(u16),
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum JrCond {
+    Z,
+    Nz,
+    C,
+    Nc,
+}
+
+impl JrCond {
+    pub fn name(self) -> &'static str {
+        match self {
+            JrCond::Z => "z",
+            JrCond::Nz => "nz",
+            JrCond::C => "c",
+            JrCond::Nc => "nc",
+        }
+    }
+}
+
 #[derive(Clone, Debug)]
 pub enum Sm83Op {
     Comment(String),
@@ -91,10 +110,21 @@ pub enum Sm83Op {
     AddSp(i16),
     Push(Reg16),
     Pop(Reg16),
+    PushAf,
+    PopAf,
     LdR8Imm(Reg8, u8),
     LdR8R8(Reg8, Reg8),
     LdR16Imm(Reg16, u16),
     LdR16Sym(Reg16, String),
+    IncR16(Reg16),
+    DecR16(Reg16),
+    IncR8(Reg8),
+    DecR8(Reg8),
+    SrlR8(Reg8),
+    RrR8(Reg8),
+    LdAFromPtr(Reg16),
+    LdPtrFromA(Reg16),
+    LdAFromHlInc,
     AddAR8(Reg8),
     AddAImm(u8),
     AdcAR8(Reg8),
@@ -102,9 +132,26 @@ pub enum Sm83Op {
     SubR8(Reg8),
     SbcAR8(Reg8),
     AndR8(Reg8),
+    AndAImm(u8),
     OrR8(Reg8),
     XorR8(Reg8),
+    XorAImm(u8),
+    CpR8(Reg8),
+    AddAHl,
+    AdcAHl,
+    SubAHl,
+    SbcAHl,
+    AndAHl,
+    OrAHl,
+    XorAHl,
     Cpl,
+    Rla,
+    Rlca,
+    SlaHl,
+    RlHl,
+    SrlHl,
+    SraHl,
+    RrHl,
     IncA,
     IncHl,
     AddHl(Reg16),
@@ -112,6 +159,9 @@ pub enum Sm83Op {
     LdHlFrameArg(u16),
     LdR8FromHl(Reg8),
     LdHlFromR8(Reg8),
+    Jr(String),
+    JrCond(JrCond, String),
+    RetCond(JrCond),
     CmpBool {
         cond: CmpCond,
         signed: bool,
@@ -692,49 +742,28 @@ pub fn allocate(lowered: LoweredFunc) -> Result<AllocatedFn> {
             let mut stack_arg_off = 0u16;
             while start_idx < m {
                 if let MInst::Arg { dst, bits, .. } = &bb.insts[start_idx] {
-                    if *bits <= 8 {
-                        if arg_reg_cursor < 5 {
-                            let reg = match arg_reg_cursor {
-                                0 => Reg8::A,
-                                1 => Reg8::B,
-                                2 => Reg8::C,
-                                3 => Reg8::D,
-                                4 => Reg8::E,
-                                _ => unreachable!(),
-                            };
-                            arg_reg_cursor += 1;
-                            state.set8(reg, *dst);
-                        } else {
+                    match next_arg_reg(&mut arg_reg_cursor, *bits) {
+                        ArgReg::R8(reg) => state.set8(reg, *dst),
+                        ArgReg::R16(pair) => state.set16(pair, *dst),
+                        ArgReg::Stack if *bits <= 8 => {
                             let r = state.alloc8(*dst, &Reg8::GPRS, &HashMap::new(), &[])?;
                             state.ops.push(Sm83Op::LdHlFrameArg(stack_arg_off));
                             state.ops.push(Sm83Op::LdR8FromHl(r));
                             stack_arg_off += 2;
                         }
-                    } else if arg_reg_cursor <= 2 {
-                        let pair = match arg_reg_cursor {
-                            0 | 1 => {
-                                arg_reg_cursor = 2;
-                                Reg16::BC
-                            }
-                            2 => {
-                                arg_reg_cursor = 4;
-                                Reg16::DE
-                            }
-                            _ => unreachable!(),
-                        };
-                        state.set16(pair, *dst);
-                    } else {
-                        let p = state.alloc16(
-                            *dst,
-                            &[Reg16::BC, Reg16::DE],
-                            &HashMap::new(),
-                            &[Reg16::HL],
-                        )?;
-                        state.ops.push(Sm83Op::LdHlFrameArg(stack_arg_off));
-                        state.ops.push(Sm83Op::LdR8FromHl(p.lo()));
-                        state.ops.push(Sm83Op::IncHl);
-                        state.ops.push(Sm83Op::LdR8FromHl(p.hi()));
-                        stack_arg_off += 2;
+                        ArgReg::Stack => {
+                            let p = state.alloc16(
+                                *dst,
+                                &[Reg16::BC, Reg16::DE],
+                                &HashMap::new(),
+                                &[Reg16::HL],
+                            )?;
+                            state.ops.push(Sm83Op::LdHlFrameArg(stack_arg_off));
+                            state.ops.push(Sm83Op::LdR8FromHl(p.lo()));
+                            state.ops.push(Sm83Op::IncHl);
+                            state.ops.push(Sm83Op::LdR8FromHl(p.hi()));
+                            stack_arg_off += 2;
+                        }
                     }
                     start_idx += 1;
                 } else {
@@ -970,8 +999,13 @@ pub fn allocate(lowered: LoweredFunc) -> Result<AllocatedFn> {
                     let cnt = state.ensure_in_reg8(*rhs, &Reg8::GPRS, nu, &[Reg8::A])?;
                     if *bits <= 8 {
                         let l =
-                            state.ensure_in_reg8(*lhs, &[Reg8::A, Reg8::B, Reg8::C], nu, &[cnt])?;
-                        let d = state.alloc8(*dst, &[l, Reg8::A, Reg8::B], nu, &[cnt])?;
+                            state.ensure_in_reg8(*lhs, &[Reg8::B, Reg8::C, Reg8::D], nu, &[cnt])?;
+                        let d = state.alloc8(
+                            *dst,
+                            &[Reg8::B, Reg8::C, Reg8::D],
+                            nu,
+                            &[cnt, Reg8::A],
+                        )?;
                         state.vacate8(Reg8::A)?;
                         state.ops.push(Sm83Op::Shift8 {
                             left: true,
@@ -1003,8 +1037,13 @@ pub fn allocate(lowered: LoweredFunc) -> Result<AllocatedFn> {
                     let cnt = state.ensure_in_reg8(*rhs, &Reg8::GPRS, nu, &[Reg8::A])?;
                     if *bits <= 8 {
                         let l =
-                            state.ensure_in_reg8(*lhs, &[Reg8::A, Reg8::B, Reg8::C], nu, &[cnt])?;
-                        let d = state.alloc8(*dst, &[l, Reg8::A, Reg8::B], nu, &[cnt])?;
+                            state.ensure_in_reg8(*lhs, &[Reg8::B, Reg8::C, Reg8::D], nu, &[cnt])?;
+                        let d = state.alloc8(
+                            *dst,
+                            &[Reg8::B, Reg8::C, Reg8::D],
+                            nu,
+                            &[cnt, Reg8::A],
+                        )?;
                         state.vacate8(Reg8::A)?;
                         state.ops.push(Sm83Op::Shift8 {
                             left: false,
@@ -1343,36 +1382,10 @@ fn emit_call(
     let mut reg_args = Vec::new();
     let mut stack_args = Vec::new();
     for &(arg, bits) in args {
-        if bits <= 8 {
-            if cursor < 5 {
-                let target = match cursor {
-                    0 => Reg8::A,
-                    1 => Reg8::B,
-                    2 => Reg8::C,
-                    3 => Reg8::D,
-                    4 => Reg8::E,
-                    _ => unreachable!(),
-                };
-                cursor += 1;
-                reg_args.push((arg, bits, Some(target), None));
-            } else {
-                stack_args.push((arg, bits));
-            }
-        } else if cursor <= 2 {
-            let target = match cursor {
-                0 | 1 => {
-                    cursor = 2;
-                    Reg16::BC
-                }
-                2 => {
-                    cursor = 4;
-                    Reg16::DE
-                }
-                _ => unreachable!(),
-            };
-            reg_args.push((arg, bits, None, Some(target)));
-        } else {
-            stack_args.push((arg, bits));
+        match next_arg_reg(&mut cursor, bits) {
+            ArgReg::R8(target) => reg_args.push((arg, bits, Some(target), None)),
+            ArgReg::R16(target) => reg_args.push((arg, bits, None, Some(target))),
+            ArgReg::Stack => stack_args.push((arg, bits)),
         }
     }
 
@@ -1490,4 +1503,44 @@ fn emit_call(
         None => {}
     }
     Ok(())
+}
+
+enum ArgReg {
+    R8(Reg8),
+    R16(Reg16),
+    Stack,
+}
+
+fn next_arg_reg(cursor: &mut usize, bits: u8) -> ArgReg {
+    if bits <= 8 {
+        if *cursor < 5 {
+            let r = match *cursor {
+                0 => Reg8::A,
+                1 => Reg8::B,
+                2 => Reg8::C,
+                3 => Reg8::D,
+                4 => Reg8::E,
+                _ => unreachable!(),
+            };
+            *cursor += 1;
+            ArgReg::R8(r)
+        } else {
+            ArgReg::Stack
+        }
+    } else if *cursor <= 3 {
+        let p = match *cursor {
+            0 | 1 => {
+                *cursor = 3;
+                Reg16::BC
+            }
+            2 | 3 => {
+                *cursor = 5;
+                Reg16::DE
+            }
+            _ => unreachable!(),
+        };
+        ArgReg::R16(p)
+    } else {
+        ArgReg::Stack
+    }
 }

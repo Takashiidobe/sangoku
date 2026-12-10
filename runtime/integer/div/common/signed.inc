@@ -1,27 +1,25 @@
-INCLUDE "runtime/integer/div/common/prepare16.inc"
 IF !DEF(SANGOKU_SIGNED_DIV)
 DEF SANGOKU_SIGNED_DIV EQU 1
 MACRO SIGNED_DIV8_PREPARE
-    ld a, b
+    ld c, a
     IF \1
-        xor c
+        xor b
     ENDC
     push af
-    bit 7, b
-    jr z, .lhs_positive
-    xor a
-    sub b
-    ld b, a
-.lhs_positive
     bit 7, c
-    jr z, .rhs_positive
+    jr z, .lhs_positive
     xor a
     sub c
     ld c, a
+.lhs_positive
+    bit 7, b
+    jr z, .rhs_positive
+    xor a
+    sub b
+    ld b, a
 .rhs_positive
 ENDM
 MACRO SIGNED_DIV16_PREPARE
-    DIV_PREPARE
     ld a, b
     IF \1
         xor d

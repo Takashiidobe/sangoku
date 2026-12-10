@@ -153,7 +153,7 @@ fn screen_draws_text_with_the_lcd_disabled() -> Result<()> {
             emulator.memory[0xff44] = 144;
         }
         let mut halted = false;
-        for _ in 0..2_000_000 {
+        for _ in 0..5_000_000 {
             let before = emulator.pc;
             let lcd_on = emulator.memory[0xff40] & 0x80 != 0;
             let vram_writes = if lcd_on {

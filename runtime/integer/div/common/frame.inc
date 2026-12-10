@@ -10,21 +10,17 @@ DEF FRAME EQU 14
 
 ; copy i32 arguments into a frame of FRAME bytes: dividend -> N, divisor -> D
 MACRO LOAD_DIV_ARGS
-    ld d, a
     add sp, -FRAME
     ld hl, sp + F_N
-    ld a, b
-    ld [hl+], a
     ld a, c
     ld [hl+], a
-    ld a, d
+    ld a, b
     ld [hl+], a
-    ld hl, sp + FRAME + 2
-    ld a, [hl]
-    ld hl, sp + F_N + 3
-    ld [hl], a
+    ld a, e
+    ld [hl+], a
+    ld [hl], d
     FOR I, 4
-        ld hl, sp + FRAME + 3 + I
+        ld hl, sp + FRAME + 2 + I
         ld a, [hl]
         ld hl, sp + F_D + I
         ld [hl], a
@@ -64,14 +60,15 @@ MACRO NEG32
     ld [hl], a
 ENDM
 
-; load the 32-bit value at sp + \1 into A, B, C, D
+; load the 32-bit value at sp + \1 into BC (low word) and DE
 MACRO RETURN_FRAME_VALUE
     ld hl, sp + \1
     ld a, [hl+]
-    ld b, [hl]
-    inc hl
-    ld c, [hl]
-    inc hl
+    ld c, a
+    ld a, [hl+]
+    ld b, a
+    ld a, [hl+]
+    ld e, a
     ld d, [hl]
 ENDM
 

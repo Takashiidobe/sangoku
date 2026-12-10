@@ -4,7 +4,7 @@ SECTION "Signed 8-bit sdiv", ROM0
 __gbc_sdiv8::
     SIGNED_DIV8_PREPARE 1
     call __gbc_div8_core
-    ld a, b
+    ld a, c
     pop de
     bit 7, d
     jr nz, .negative

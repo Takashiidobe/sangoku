@@ -10,17 +10,17 @@ MACRO MUL32_STEP
     jr nc, .skip\@
     ld hl, sp + 4
     ld a, [hl+]
-    add e
-    ld e, a
-    ld a, [hl+]
-    adc d
-    ld d, a
-    ld a, [hl+]
-    adc c
+    add c
     ld c, a
-    ld a, [hl]
+    ld a, [hl+]
     adc b
     ld b, a
+    ld a, [hl+]
+    adc e
+    ld e, a
+    ld a, [hl]
+    adc d
+    ld d, a
 .skip\@
     ld hl, sp + 4
     sla [hl]
@@ -32,21 +32,17 @@ MACRO MUL32_STEP
     rl [hl]
 ENDM
 
-    ld d, a
     add sp, -8
     ld hl, sp + 0
-    ld a, b
-    ld [hl+], a
     ld a, c
     ld [hl+], a
-    ld a, d
+    ld a, b
     ld [hl+], a
-    ld hl, sp + 10
-    ld a, [hl]
-    ld hl, sp + 3
-    ld [hl], a
+    ld a, e
+    ld [hl+], a
+    ld [hl], d
     FOR I, 4
-        ld hl, sp + 11 + I
+        ld hl, sp + 10 + I
         ld a, [hl]
         ld hl, sp + 4 + I
         ld [hl], a
@@ -76,8 +72,4 @@ ENDM
     ENDC
 .done
     add sp, 8
-    ld a, e
-    ld e, b
-    ld b, d
-    ld d, e
     ret

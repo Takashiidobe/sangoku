@@ -7,11 +7,7 @@ use std::path::Path;
 
 pub fn caller(entry: &str, lhs: u16, rhs: u16) -> String {
     format!(
-        "SECTION \"Audit caller\", ROM0[$100]\naudit_start::\n    ld b, {}\n    ld c, {}\n    ld a, {}\n    add sp, -2\n    ld hl, sp + 0\n    ld [hl], a\n    ld a, {}\n    call {entry}\n    add sp, 2\naudit_done::\n",
-        lhs & 255,
-        lhs >> 8,
-        rhs >> 8,
-        rhs & 255
+        "SECTION \"Audit caller\", ROM0[$100]\naudit_start::\n    ld bc, {lhs}\n    ld de, {rhs}\n    call {entry}\naudit_done::\n"
     )
 }
 pub fn execute(
@@ -29,14 +25,12 @@ pub fn execute(
     emu.set_hl(0x1234);
     emu.f = 0xF0;
     emu.set_sp(0xD000);
+    [emu.c, emu.b] = lhs.to_le_bytes();
+    [emu.e, emu.d] = rhs.to_le_bytes();
     let entry_stack = if body {
-        emu.b = lhs as u8;
-        emu.c = (lhs >> 8) as u8;
-        emu.a = rhs as u8;
-        emu.set_sp(emu.sp().wrapping_sub(4));
+        emu.set_sp(emu.sp().wrapping_sub(2));
         emu.write16(emu.sp(), program.symbols[stop_symbol]);
-        emu.memory[emu.sp() as usize + 2] = (rhs >> 8) as u8;
-        4
+        2
     } else {
         0
     };
@@ -89,7 +83,7 @@ pub fn execute(
         "status":status,
         "registers":regs,
         "observed_register_changes":changes,
-        "stack_restored":status=="returned"&&emu.sp()==if body{0xCFFE}else{0xD000}
+        "stack_restored":status=="returned"&&emu.sp()==0xD000
     }))
 }
 pub fn measure(helper: &str, lhs: u16, rhs: u16, artifacts: Option<&Path>) -> Result<Value> {

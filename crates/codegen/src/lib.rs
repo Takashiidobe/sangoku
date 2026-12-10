@@ -203,18 +203,21 @@ fn try_codegen_crate(tcx: TyCtxt<'_>, mir_dump: Option<&Path>) -> Result<Compile
                         tcx.symbol_name(rustc_middle::ty::Instance::mono(tcx, def_id))
                             .name
                     );
-                    let bytes = match tcx.eval_static_initializer(def_id) {
-                        Ok(alloc) => alloc
-                            .inner()
-                            .inspect_with_uninit_and_ptr_outside_interpreter(0..alloc.inner().len())
-                            .to_vec(),
-                        Err(_) => Vec::new(),
+                    let item = match tcx.eval_static_initializer(def_id) {
+                        Ok(alloc) => ir::static_item(
+                            tcx,
+                            &cgu_prefix,
+                            &mut const_allocs,
+                            sym,
+                            alloc.inner(),
+                        )?,
+                        Err(_) => emit::StaticItem {
+                            sym,
+                            bytes: Vec::new(),
+                            relocs: Vec::new(),
+                        },
                     };
-                    statics.push(emit::StaticItem {
-                        sym,
-                        bytes,
-                        relocs: Vec::new(),
-                    });
+                    statics.push(item);
                 }
                 MonoItem::GlobalAsm(_) => {}
             }

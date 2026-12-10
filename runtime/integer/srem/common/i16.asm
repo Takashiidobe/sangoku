@@ -18,5 +18,4 @@ __gbc_srem16::
     sbc b
     ld b, a
 .done
-    ld a, c
     ret

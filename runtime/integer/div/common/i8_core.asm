@@ -1,6 +1,6 @@
 SECTION "8-bit unsigned magnitude division", ROM0
 __gbc_div8_core::
-    ld a, c
+    ld a, b
     or a
     jr nz, .nonzero
     rst $10
@@ -8,12 +8,12 @@ __gbc_div8_core::
     xor a
     ld e, 8
 .loop
-    sla b
+    sla c
     rla
-    cp c
+    cp b
     jr c, .next
-    sub c
-    inc b
+    sub b
+    inc c
 .next
     dec e
     jr nz, .loop

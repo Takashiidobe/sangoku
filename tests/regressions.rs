@@ -44,20 +44,15 @@ mod multiply {
             .unwrap()
         });
         let mut e = support::emu::Emulator::new(&p.rom, 0x100).unwrap();
-        e.b = lhs as u8;
-        e.c = (lhs >> 8) as u8;
-        e.a = rhs as u8;
-        e.d = 0x55;
-        e.e = 0xAA;
+        [e.c, e.b] = lhs.to_le_bytes();
+        [e.e, e.d] = rhs.to_le_bytes();
         e.set_hl(0x1234);
         e.f = 0xF0;
         e.set_sp(0xD000);
         e.write16(e.sp(), 0x150);
-        e.memory[e.sp() as usize + 2] = (rhs >> 8) as u8;
         let ticks = e.run_until(0x150, 1000).unwrap();
         assert_eq!(e.sp(), 0xD002);
-        assert_eq!(e.memory[0xD002], (rhs >> 8) as u8);
-        let result = e.a as u16 | (e.b as u16) << 8;
+        let result = u16::from_le_bytes([e.c, e.b]);
         assert_eq!(result, lhs.wrapping_mul(rhs));
         (result, ticks)
     }
@@ -85,7 +80,7 @@ mod multiply {
             let (_, t) = product(0x1234, b);
             assert_eq!(
                 t,
-                if b < 256 { 480 } else { 848 } + 4 * b.count_ones() as u64
+                if b < 256 { 452 } else { 820 } + 4 * b.count_ones() as u64
             );
         }
     }
@@ -100,12 +95,12 @@ mod runtime_division {
                     for body in [true, false] {
                         let v = d::run_case(runtime(), op, a, b, body, 0x55)?;
                         good(&v);
-                        assert_eq!(v["peak_stack_bytes"], 6);
+                        assert_eq!(v["peak_stack_bytes"], 4);
                     }
                 }
                 let v = d::run_case(runtime(), "separate", a, b, false, 0x55)?;
                 good(&v);
-                assert_eq!(v["peak_stack_bytes"], 8);
+                assert_eq!(v["peak_stack_bytes"], 6);
             }
         }
         Ok(())
@@ -135,7 +130,7 @@ mod runtime_division {
                     let v = d::run_case(runtime(), op, a, 0, body, 0x55)?;
                     good(&v);
                     assert_eq!(v["status"], "rst_10");
-                    assert_eq!(v["peak_stack_bytes"], 8);
+                    assert_eq!(v["peak_stack_bytes"], 6);
                 }
             }
         }
@@ -152,10 +147,10 @@ mod runtime_division {
                     "Unsigned 16-bit division core"
                 ]
             ),
-            95
+            80
         );
         assert!(!runtime().symbols.contains_key("audit_both"));
-        for (op, cost) in [("q", 1236), ("r", 1240)] {
+        for (op, cost) in [("q", 1124), ("r", 1132)] {
             let v = d::run_case(runtime(), op, 1, 1, false, 0x55)?;
             good(&v);
             assert_eq!(v["cycles"], cost);
@@ -243,10 +238,10 @@ mod division_audit {
         for (v, p) in divs() {
             assert_eq!(
                 p.size("ROM0", &["Audit division"]) - d::quotient_remainder_size(v, None)?,
-                14
+                6
             );
         }
-        assert_eq!(d::quotient_remainder_size("sdcc-z80", None)?, 95);
+        assert_eq!(d::quotient_remainder_size("sdcc-z80", None)?, 80);
         Ok(())
     }
     #[test]
@@ -392,15 +387,15 @@ mod harness {
         let r = r::measure("mul16", 1, 1, None)?;
         assert_eq!(
             r["sizes"],
-            json!({"helper_code_bytes":30,"table_rom_bytes":0,"caller_code_bytes":18,"scratch_ram_bytes":0})
+            json!({"helper_code_bytes":25,"table_rom_bytes":0,"caller_code_bytes":9,"scratch_ram_bytes":0})
         );
-        for (mode, cycles, entry, extra) in [("body", 484, 4, 0), ("caller", 592, 0, 4)] {
+        for (mode, cycles, entry, extra) in [("body", 456, 2, 0), ("caller", 504, 0, 2)] {
             let r = &r["measurements"][mode];
             good(r);
             assert_eq!(r["cycles"], cycles);
             assert_eq!(r["entry_stack_bytes"], entry);
             assert_eq!(r["peak_additional_stack_bytes"], extra);
-            assert_eq!(r["peak_stack_bytes"], 4);
+            assert_eq!(r["peak_stack_bytes"], 2);
             assert_eq!(r["scratch_written_bytes"], 0);
         }
         Ok(())
@@ -410,15 +405,15 @@ mod harness {
         let r = r::measure("stack-fixture", 1, 1, None)?;
         assert_eq!(
             r["sizes"],
-            json!({"helper_code_bytes":24,"table_rom_bytes":2,"caller_code_bytes":18,"scratch_ram_bytes":4})
+            json!({"helper_code_bytes":24,"table_rom_bytes":2,"caller_code_bytes":9,"scratch_ram_bytes":4})
         );
-        for (mode, cycles, entry, extra) in [("body", 180, 4, 6), ("caller", 288, 0, 10)] {
+        for (mode, cycles, entry, extra) in [("body", 180, 2, 6), ("caller", 228, 0, 8)] {
             let r = &r["measurements"][mode];
             good(r);
             assert_eq!(r["cycles"], cycles);
             assert_eq!(r["entry_stack_bytes"], entry);
             assert_eq!(r["peak_additional_stack_bytes"], extra);
-            assert_eq!(r["peak_stack_bytes"], 10);
+            assert_eq!(r["peak_stack_bytes"], entry + extra);
             assert_eq!(r["scratch_written_bytes"], 1);
             assert_eq!(r["registers"]["a"], 42);
         }
@@ -430,7 +425,7 @@ mod harness {
         for v in r["measurements"].as_object().unwrap().values() {
             good(v);
             assert_eq!(v["status"], "rst_10");
-            assert_eq!(v["peak_stack_bytes"], 8);
+            assert_eq!(v["peak_stack_bytes"], 6);
         }
         Ok(())
     }

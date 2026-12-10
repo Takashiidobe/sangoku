@@ -97,7 +97,7 @@ pub fn quotient_remainder_size(variant: &str, artifacts: Option<&Path>) -> Resul
 }
 fn setup_call(entry: &str) -> String {
     format!(
-        "    ld hl, audit_inputs\n    ld b, [hl]\n    inc hl\n    ld c, [hl]\n    inc hl\n    ld a, [hl]\n    ld e, a\n    inc hl\n    ld a, [hl]\n    add sp, -2\n    ld hl, sp + 0\n    ld [hl], a\n    ld a, e\n    call {entry}\n    add sp, 2\n"
+        "    ld hl, audit_inputs\n    ld a, [hl+]\n    ld c, a\n    ld a, [hl+]\n    ld b, a\n    ld a, [hl+]\n    ld e, a\n    ld d, [hl]\n    call {entry}\n"
     )
 }
 pub fn build(variant: &str, artifacts: Option<&Path>) -> Result<Program> {
@@ -113,9 +113,9 @@ pub fn build(variant: &str, artifacts: Option<&Path>) -> Result<Program> {
         caller += &format!("audit_{op}_start::\n");
         if *op == "separate" {
             caller += &setup_call("audit_q");
-            caller += "    ld c, a\n    push bc\n";
+            caller += "    push bc\n";
             caller += &setup_call("audit_r");
-            caller += "    ld c, a\n    ld d, b\n    pop hl\n    ld a, l\n    ld b, h\n";
+            caller += "    ld e, c\n    ld d, b\n    pop bc\n";
         } else {
             caller += &setup_call(&format!("audit_{op}"));
         }
@@ -158,15 +158,13 @@ pub fn run_case(
             let a = program.symbols["audit_inputs"] as usize;
             e.memory[a..a + 2].copy_from_slice(&lhs.to_le_bytes());
             e.memory[a + 2..a + 4].copy_from_slice(&rhs.to_le_bytes());
-            e.d = poison;
-            e.e = poison ^ 255;
             e.set_hl(u16::from_be_bytes([poison, poison ^ 255]));
         },
     )?;
     let regs = &r["registers"];
-    let value = number(&regs["a"]) | number(&regs["b"]) << 8;
+    let value = number(&regs["c"]) | number(&regs["b"]) << 8;
     let actual = if op == "both" || op == "separate" {
-        json!([value, number(&regs["c"]) | number(&regs["d"]) << 8])
+        json!([value, number(&regs["e"]) | number(&regs["d"]) << 8])
     } else {
         json!(value)
     };

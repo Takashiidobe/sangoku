@@ -27,22 +27,22 @@ fn run(
 ) -> Result<(u32, u64, i32)> {
     let mut e = program.emulator(entry)?;
     let n = (width / 8) as usize;
-    let arguments: Vec<_> = lhs.to_le_bytes()[..n]
-        .iter()
-        .chain(&rhs.to_le_bytes()[..n])
-        .copied()
-        .collect();
-    [e.b, e.c, e.a] = [
-        arguments[0],
-        arguments[1],
-        arguments.get(2).copied().unwrap_or(0xa5),
-    ];
-    e.d = 0x55;
-    e.e = 0xaa;
+    [e.a, e.b, e.c, e.d, e.e] = [0xa5, 0x11, 0x22, 0x55, 0xaa];
+    let mut stack = vec![];
+    match width {
+        8 => [e.a, e.b] = [lhs as u8, rhs as u8],
+        16 => {
+            [e.c, e.b] = (lhs as u16).to_le_bytes();
+            [e.e, e.d] = (rhs as u16).to_le_bytes();
+        }
+        _ => {
+            [e.c, e.b, e.e, e.d] = lhs.to_le_bytes();
+            stack.extend_from_slice(&rhs.to_le_bytes()[..n]);
+        }
+    }
     e.set_hl(0xbeef);
     e.set_sp(0xde00);
     e.write16(0xde00, program.symbols["done"]);
-    let mut stack = arguments.get(3..).unwrap_or(&[]).to_vec();
     stack.extend([0x12, 0x34]);
     e.memory[0xde02..0xde02 + stack.len()].copy_from_slice(&stack);
     e.reset_metrics();
@@ -58,7 +58,11 @@ fn run(
         "{entry}: non-stack write"
     );
     Ok((
-        u32::from_le_bytes([e.a, e.b, e.c, e.d]) & (u32::MAX >> (32 - width)),
+        match width {
+            8 => u32::from(e.a),
+            16 => u32::from(u16::from_le_bytes([e.c, e.b])),
+            _ => u32::from_le_bytes([e.c, e.b, e.e, e.d]),
+        },
         e.cycles,
         e.peak_stack_bytes,
     ))

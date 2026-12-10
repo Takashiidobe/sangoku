@@ -2,27 +2,23 @@ SECTION "16-bit multiplication", ROM0
 
 EXPORT __gbc_mul16
 __gbc_mul16::
-    ld d, c
-    ld e, b
-    ld c, a
-    ld hl, sp + 2
-    ld a, [hl]
+    ld a, d
     ld hl, 0
-    ld b, 16
+    ld d, 16
     or a
     jr nz, .bit
-    ld b, 8
-    ld a, c
+    ld d, 8
+    ld a, e
 .loop
     add hl, hl
 .bit
-    rl c
+    rl e
     rla
     jr nc, .skip_add
-    add hl, de
+    add hl, bc
 .skip_add
-    dec b
+    dec d
     jr nz, .loop
-    ld a, l
+    ld c, l
     ld b, h
     ret

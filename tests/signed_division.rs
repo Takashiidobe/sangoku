@@ -71,12 +71,18 @@ fn check(program: &harness::Program, prefix: &str) -> Result<()> {
                     .chain(&(b as u32).to_le_bytes()[..n])
                     .copied()
                     .collect();
-                e.b = args[0];
-                e.c = args[1];
-                e.a = args.get(2).copied().unwrap_or(0xa5);
+                [e.a, e.d, e.e] = [0xa5, 0x55, 0xaa];
+                match bits {
+                    8 => [e.a, e.b] = [args[0], args[1]],
+                    16 => [e.c, e.b, e.e, e.d] = [args[0], args[1], args[2], args[3]],
+                    _ => [e.c, e.b, e.e, e.d] = [args[0], args[1], args[2], args[3]],
+                }
                 e.set_sp(0xde00);
                 e.write16(0xde00, program.symbols["done"]);
-                let mut saved = args.get(3..).unwrap_or(&[]).to_vec();
+                let mut saved = args
+                    .get(if bits == 32 { 4.. } else { args.len().. })
+                    .unwrap_or(&[])
+                    .to_vec();
                 saved.extend([0x12, 0x34]);
                 e.memory[0xde02..0xde02 + saved.len()].copy_from_slice(&saved);
                 e.reset_metrics();
@@ -94,7 +100,11 @@ fn check(program: &harness::Program, prefix: &str) -> Result<()> {
                 if !trap {
                     let expected = if op == "sdiv" { a / b } else { a % b };
                     let mask = (1u64 << bits) - 1;
-                    let got = u32::from_le_bytes([e.a, e.b, e.c, e.d]);
+                    let got = match bits {
+                        8 => u32::from(e.a),
+                        16 => u32::from(u16::from_le_bytes([e.c, e.b])),
+                        _ => u32::from_le_bytes([e.c, e.b, e.e, e.d]),
+                    };
                     ensure!(
                         u64::from(got) & mask == expected as u64 & mask,
                         "{entry}: {a} {b}: {got:x}, expected {expected:x}"
