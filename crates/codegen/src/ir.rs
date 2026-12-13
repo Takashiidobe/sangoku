@@ -3230,18 +3230,41 @@ pub fn lower_mir<'tcx>(
                         "volatile_store" if args.len() == 2 => {
                             let (addr, _) =
                                 lowerer.lower_operand(&args[0].node, &mut insts, span)?;
-                            let (val, val_kind) =
-                                lowerer.lower_operand(&args[1].node, &mut insts, span)?;
-                            insts.push(Inst {
-                                dst: None,
-                                kind: val_kind,
-                                op: Op::Store {
-                                    addr,
-                                    offset: 0,
-                                    val,
-                                    bits: val_kind.bits,
-                                },
-                            });
+                            let val_ty = lowerer.mono(args[1].node.ty(body, tcx));
+                            match classify_type(tcx, val_ty, span)? {
+                                LocalKind::Zst => {}
+                                LocalKind::Scalar(val_kind) => {
+                                    let (val, _) =
+                                        lowerer.lower_operand(&args[1].node, &mut insts, span)?;
+                                    insts.push(Inst {
+                                        dst: None,
+                                        kind: val_kind,
+                                        op: Op::Store {
+                                            addr,
+                                            offset: 0,
+                                            val,
+                                            bits: val_kind.bits,
+                                        },
+                                    });
+                                }
+                                LocalKind::Stack(size) => {
+                                    let src_ptr = lowerer.lower_stack_operand_ptr(
+                                        &args[1].node,
+                                        size,
+                                        &mut insts,
+                                        span,
+                                    )?;
+                                    insts.push(Inst {
+                                        dst: None,
+                                        kind: IntKind::U16,
+                                        op: Op::MemCopy {
+                                            dst: addr,
+                                            src: src_ptr,
+                                            size,
+                                        },
+                                    });
+                                }
+                            }
                             handled_intrinsic = true;
                         }
                         "abort_immediate" => {

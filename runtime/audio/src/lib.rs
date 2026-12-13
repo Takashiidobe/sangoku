@@ -302,3 +302,9 @@ impl Drum {
         }
     }
 }
+
+impl Default for Drum {
+    fn default() -> Self {
+        Self::new()
+    }
+}

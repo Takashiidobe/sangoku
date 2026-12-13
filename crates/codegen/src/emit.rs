@@ -451,10 +451,11 @@ fn emit_sm83_helpers(out: &mut String, funcs: &[AllocatedFn], cmp_id: &mut usize
                     "__sm83_usat_sub8" => need_usat_sub8 = true,
                     "__sm83_usat_sub16" => need_usat_sub16 = true,
                     "__sm83_abort" => need_abort = true,
-                    other if parse_wide_helper(other).is_some() => {
-                        if !wide_helpers.iter().any(|s| s == other) {
-                            wide_helpers.push(other.to_string());
-                        }
+                    other
+                        if parse_wide_helper(other).is_some()
+                            && !wide_helpers.iter().any(|s| s == other) =>
+                    {
+                        wide_helpers.push(other.to_string());
                     }
                     _ => {}
                 }
@@ -516,10 +517,9 @@ fn parse_wide_helper(sym: &str) -> Option<(&str, usize, bool)> {
         (prefix, (8, false))
     } else if let Some(prefix) = rest.strip_suffix("_i128") {
         (prefix, (16, true))
-    } else if let Some(prefix) = rest.strip_suffix("_u128") {
-        (prefix, (16, false))
     } else {
-        return None;
+        let prefix = rest.strip_suffix("_u128")?;
+        (prefix, (16, false))
     };
     match op {
         "add" | "sub" | "and" | "or" | "xor" | "add_ovf" | "sub_ovf" | "shl" | "shr" | "neg"

@@ -51,7 +51,7 @@ impl<T, const N: usize> FixedVec<T, N> {
         let len = self.len;
         self.len = 0;
         unsafe {
-            ptr::drop_in_place(slice::from_raw_parts_mut(
+            ptr::drop_in_place(core::ptr::slice_from_raw_parts_mut(
                 self.buf.as_mut_ptr().cast::<T>(),
                 len,
             ))
