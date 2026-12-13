@@ -33,4 +33,8 @@ pub(super) const OBJECTS: &[Object] = &[
     object!("wide64", "runtime/integer/wide/common/i64.asm"),
     object!("wide128", "runtime/integer/wide/common/i128.asm"),
     object!("wide_core", "runtime/integer/wide/common/core.asm"),
+    object!("usat_add8", "runtime/integer/sat/common/usat_add8.asm"),
+    object!("usat_add16", "runtime/integer/sat/common/usat_add16.asm"),
+    object!("usat_sub8", "runtime/integer/sat/common/usat_sub8.asm"),
+    object!("usat_sub16", "runtime/integer/sat/common/usat_sub16.asm"),
 ];

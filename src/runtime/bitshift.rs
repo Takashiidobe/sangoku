@@ -26,6 +26,7 @@ pub(super) const OBJECTS: &[Object] = &[
     object!("bitrev16_opt", "runtime/bitshift/bitrev/speed/i16.asm"),
     object!("bitrev32_size", "runtime/bitshift/bitrev/size/i32.asm"),
     object!("bitrev32_opt", "runtime/bitshift/bitrev/speed/i32.asm"),
+    object!("bitrev32_ptr", "runtime/bitshift/bitrev/common/u32_ptr.asm"),
     object!("clz_byte_opt", "runtime/bitshift/clz/speed/byte.asm"),
     object!("ctz_byte_opt", "runtime/bitshift/ctz/speed/byte.asm"),
     object!("bitrev_byte_size", "runtime/bitshift/bitrev/size/byte.asm"),
