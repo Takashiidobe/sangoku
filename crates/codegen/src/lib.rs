@@ -165,7 +165,18 @@ fn try_codegen_crate(tcx: TyCtxt<'_>, mir_dump: Option<&Path>) -> Result<Compile
     let mut modules = Vec::new();
     let mut mir_text = String::new();
 
-    for cgu in tcx.collect_and_partition_mono_items(()).codegen_units {
+    let partitioning = tcx.collect_and_partition_mono_items(());
+    let collected_fns: std::collections::HashSet<String> = partitioning
+        .codegen_units
+        .iter()
+        .flat_map(|cgu| cgu.items_in_deterministic_order(tcx))
+        .filter_map(|(item, _)| match item {
+            MonoItem::Fn(inst) => Some(format!("__rust_{}", tcx.symbol_name(inst).name)),
+            _ => None,
+        })
+        .collect();
+
+    for cgu in partitioning.codegen_units {
         let mut funcs = Vec::new();
         let mut statics: Vec<emit::StaticItem> = Vec::new();
         let mut const_allocs = std::collections::BTreeMap::new();
@@ -184,7 +195,13 @@ fn try_codegen_crate(tcx: TyCtxt<'_>, mir_dump: Option<&Path>) -> Result<Compile
         for (item, _) in cgu.items_in_deterministic_order(tcx) {
             match item {
                 MonoItem::Fn(instance) => {
-                    let func_ir = ir::lower_mir(tcx, instance, &cgu_prefix, &mut const_allocs)?;
+                    let func_ir = ir::lower_mir(
+                        tcx,
+                        instance,
+                        &cgu_prefix,
+                        &mut const_allocs,
+                        &collected_fns,
+                    )?;
                     mir_text.push_str(&format!(
                         "// symbol: {}\n{}\n",
                         func_ir.symbol, func_ir.mir_text

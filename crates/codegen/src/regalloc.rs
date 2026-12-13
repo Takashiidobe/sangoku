@@ -1365,7 +1365,8 @@ pub fn allocate(lowered: LoweredFunc) -> Result<AllocatedFn> {
         body_ops.append(&mut state.ops);
     }
 
-    let frame_bytes = state.next_spill as i16;
+    let frame_u16 = (state.next_spill + 1) & !1;
+    let frame_bytes = frame_u16 as i16;
 
     let mut ops = Vec::with_capacity(body_ops.len() + 4);
     if frame_bytes > 0 {
@@ -1374,7 +1375,7 @@ pub fn allocate(lowered: LoweredFunc) -> Result<AllocatedFn> {
     for op in body_ops {
         match op {
             Sm83Op::LdHlFrameArg(off) => {
-                ops.push(Sm83Op::LdHlSp(state.next_spill + 2 + off));
+                ops.push(Sm83Op::LdHlSp(frame_u16 + 2 + off));
             }
             Sm83Op::Ret => {
                 if frame_bytes > 0 {

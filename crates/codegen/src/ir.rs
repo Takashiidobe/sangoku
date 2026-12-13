@@ -324,6 +324,7 @@ struct MirLowerer<'a, 'tcx> {
     body: &'a Body<'tcx>,
     cgu_prefix: &'a str,
     const_allocs: &'a mut BTreeMap<AllocId, StaticItem>,
+    collected_fns: &'a std::collections::HashSet<String>,
     sret: Option<(VReg, u16)>,
     next_vreg: u32,
     locals: HashMap<Local, (Option<VReg>, Option<IntKind>)>,
@@ -341,6 +342,7 @@ impl<'a, 'tcx> MirLowerer<'a, 'tcx> {
         body: &'a Body<'tcx>,
         cgu_prefix: &'a str,
         const_allocs: &'a mut BTreeMap<AllocId, StaticItem>,
+        collected_fns: &'a std::collections::HashSet<String>,
     ) -> Self {
         Self {
             tcx,
@@ -348,6 +350,7 @@ impl<'a, 'tcx> MirLowerer<'a, 'tcx> {
             body,
             cgu_prefix,
             const_allocs,
+            collected_fns,
             sret: None,
             next_vreg: 0,
             locals: HashMap::new(),
@@ -597,9 +600,9 @@ impl<'a, 'tcx> MirLowerer<'a, 'tcx> {
     }
 
     fn alloc_temp_stack(&mut self, size: u16, span: Span) -> Result<u16> {
-        let off = self.local_stack_bytes;
-        self.local_stack_bytes = self
-            .local_stack_bytes
+        let align = if size >= 2 { 2 } else { 1 };
+        let off = (self.local_stack_bytes + align - 1) & !(align - 1);
+        self.local_stack_bytes = off
             .checked_add(size.max(1))
             .ok_or(CodegenError::UnsupportedStatement { span })?;
         Ok(off)
@@ -751,9 +754,9 @@ impl<'a, 'tcx> MirLowerer<'a, 'tcx> {
                 ty: rustc_middle::ty::print::with_no_trimmed_paths!(ty.to_string()),
             })?;
         let size = layout.size.bytes().max(1) as u16;
-        let off = self.local_stack_bytes;
-        self.local_stack_bytes = self
-            .local_stack_bytes
+        let align = (layout.align.bytes() as u16).max(1);
+        let off = (self.local_stack_bytes + align - 1) & !(align - 1);
+        self.local_stack_bytes = off
             .checked_add(size)
             .ok_or(CodegenError::UnsupportedStatement { span })?;
         self.local_stack_slots.insert(local, off);
@@ -1182,75 +1185,190 @@ impl<'a, 'tcx> MirLowerer<'a, 'tcx> {
                     } => {
                         let tag_off =
                             off + layout.fields.offset(tag_field.as_usize()).bytes() as i16;
-                        let tag_bits = (tag.size(&self.tcx).bytes() * 8).clamp(8, 16) as u8;
-                        let tag_kind = if tag_bits <= 8 {
-                            IntKind::U8
-                        } else {
-                            IntKind::U16
-                        };
-                        let raw_tag = self.fresh_vreg();
-                        insts.push(Inst {
-                            dst: Some(raw_tag),
-                            kind: tag_kind,
-                            op: Op::Load {
-                                addr,
-                                offset: tag_off,
-                            },
-                        });
-                        let read_tag = || match tag.primitive() {
-                            _ if discr_kind.bits <= tag_kind.bits => Op::Copy(raw_tag),
-                            rustc_abi::Primitive::Int(_, true) => Op::SExt(raw_tag),
-                            _ => Op::ZExt(raw_tag),
-                        };
-                        match tag_encoding {
-                            rustc_abi::TagEncoding::Direct => {
-                                insts.push(Inst {
-                                    dst: Some(dst),
-                                    kind: discr_kind,
-                                    op: read_tag(),
-                                });
-                            }
-                            rustc_abi::TagEncoding::Niche {
+                        let tag_bytes = tag.size(&self.tcx).bytes() as usize;
+                        if tag_bytes > 2
+                            && let rustc_abi::TagEncoding::Niche {
                                 untagged_variant,
                                 niche_variants,
                                 niche_start,
-                            } => {
-                                if niche_variants.start == niche_variants.last {
-                                    let nv = niche_variants.start.as_u32() as u16;
-                                    let uv = untagged_variant.as_u32() as u16;
-                                    let ns = *niche_start as u16;
-                                    let nsv = self.fresh_vreg();
+                            } = tag_encoding
+                            && niche_variants.start == niche_variants.last
+                            && ((niche_variants.start.as_u32() == 0
+                                && untagged_variant.as_u32() == 1)
+                                || (niche_variants.start.as_u32() == 1
+                                    && untagged_variant.as_u32() == 0))
+                        {
+                            let mut acc: Option<VReg> = None;
+                            for byte_idx in (0..tag_bytes).step_by(2) {
+                                let (chunk, chunk_kind) = if byte_idx + 1 < tag_bytes {
+                                    let v = self.fresh_vreg();
                                     insts.push(Inst {
-                                        dst: Some(nsv),
-                                        kind: tag_kind,
-                                        op: Op::Const(ns),
-                                    });
-                                    let cond = if nv == 0 && uv == 1 {
-                                        CmpCond::Ne
-                                    } else {
-                                        CmpCond::Eq
-                                    };
-                                    let cmp_v = self.fresh_vreg();
-                                    insts.push(Inst {
-                                        dst: Some(cmp_v),
-                                        kind: IntKind::BOOL,
-                                        op: Op::Cmp {
-                                            cond,
-                                            signed: false,
-                                            lhs: raw_tag,
-                                            rhs: nsv,
+                                        dst: Some(v),
+                                        kind: IntKind::U16,
+                                        op: Op::Load {
+                                            addr,
+                                            offset: tag_off + byte_idx as i16,
                                         },
                                     });
-                                    if (nv == 0 && uv == 1) || (nv == 1 && uv == 0) {
+                                    (v, IntKind::U16)
+                                } else {
+                                    let b = self.fresh_vreg();
+                                    insts.push(Inst {
+                                        dst: Some(b),
+                                        kind: IntKind::U8,
+                                        op: Op::Load {
+                                            addr,
+                                            offset: tag_off + byte_idx as i16,
+                                        },
+                                    });
+                                    let v = self.fresh_vreg();
+                                    insts.push(Inst {
+                                        dst: Some(v),
+                                        kind: IntKind::U16,
+                                        op: Op::ZExt(b),
+                                    });
+                                    (v, IntKind::U16)
+                                };
+                                let mask = ((*niche_start >> (byte_idx * 8)) & 0xffff) as u16;
+                                let diff = if mask == 0 {
+                                    chunk
+                                } else {
+                                    let mv = self.fresh_vreg();
+                                    insts.push(Inst {
+                                        dst: Some(mv),
+                                        kind: chunk_kind,
+                                        op: Op::Const(mask),
+                                    });
+                                    let x = self.fresh_vreg();
+                                    insts.push(Inst {
+                                        dst: Some(x),
+                                        kind: chunk_kind,
+                                        op: Op::Xor(chunk, mv),
+                                    });
+                                    x
+                                };
+                                acc = Some(match acc {
+                                    None => diff,
+                                    Some(prev) => {
+                                        let o = self.fresh_vreg();
                                         insts.push(Inst {
-                                            dst: Some(dst),
-                                            kind: discr_kind,
-                                            op: if discr_kind.bits > 8 {
-                                                Op::ZExt(cmp_v)
-                                            } else {
-                                                Op::Copy(cmp_v)
+                                            dst: Some(o),
+                                            kind: IntKind::U16,
+                                            op: Op::Or(prev, diff),
+                                        });
+                                        o
+                                    }
+                                });
+                            }
+                            let acc = acc.unwrap();
+                            let zero = self.fresh_vreg();
+                            insts.push(Inst {
+                                dst: Some(zero),
+                                kind: IntKind::U16,
+                                op: Op::Const(0),
+                            });
+                            let cond = if niche_variants.start.as_u32() == 0 {
+                                CmpCond::Ne
+                            } else {
+                                CmpCond::Eq
+                            };
+                            let cmp_v = self.fresh_vreg();
+                            insts.push(Inst {
+                                dst: Some(cmp_v),
+                                kind: IntKind::BOOL,
+                                op: Op::Cmp {
+                                    cond,
+                                    signed: false,
+                                    lhs: acc,
+                                    rhs: zero,
+                                },
+                            });
+                            insts.push(Inst {
+                                dst: Some(dst),
+                                kind: discr_kind,
+                                op: if discr_kind.bits > 8 {
+                                    Op::ZExt(cmp_v)
+                                } else {
+                                    Op::Copy(cmp_v)
+                                },
+                            });
+                        } else {
+                            let tag_bits = (tag_bytes * 8).clamp(8, 16) as u8;
+                            let tag_kind = if tag_bits <= 8 {
+                                IntKind::U8
+                            } else {
+                                IntKind::U16
+                            };
+                            let raw_tag = self.fresh_vreg();
+                            insts.push(Inst {
+                                dst: Some(raw_tag),
+                                kind: tag_kind,
+                                op: Op::Load {
+                                    addr,
+                                    offset: tag_off,
+                                },
+                            });
+                            let read_tag = || match tag.primitive() {
+                                _ if discr_kind.bits <= tag_kind.bits => Op::Copy(raw_tag),
+                                rustc_abi::Primitive::Int(_, true) => Op::SExt(raw_tag),
+                                _ => Op::ZExt(raw_tag),
+                            };
+                            match tag_encoding {
+                                rustc_abi::TagEncoding::Direct => {
+                                    insts.push(Inst {
+                                        dst: Some(dst),
+                                        kind: discr_kind,
+                                        op: read_tag(),
+                                    });
+                                }
+                                rustc_abi::TagEncoding::Niche {
+                                    untagged_variant,
+                                    niche_variants,
+                                    niche_start,
+                                } => {
+                                    if niche_variants.start == niche_variants.last {
+                                        let nv = niche_variants.start.as_u32() as u16;
+                                        let uv = untagged_variant.as_u32() as u16;
+                                        let ns = *niche_start as u16;
+                                        let nsv = self.fresh_vreg();
+                                        insts.push(Inst {
+                                            dst: Some(nsv),
+                                            kind: tag_kind,
+                                            op: Op::Const(ns),
+                                        });
+                                        let cond = if nv == 0 && uv == 1 {
+                                            CmpCond::Ne
+                                        } else {
+                                            CmpCond::Eq
+                                        };
+                                        let cmp_v = self.fresh_vreg();
+                                        insts.push(Inst {
+                                            dst: Some(cmp_v),
+                                            kind: IntKind::BOOL,
+                                            op: Op::Cmp {
+                                                cond,
+                                                signed: false,
+                                                lhs: raw_tag,
+                                                rhs: nsv,
                                             },
                                         });
+                                        if (nv == 0 && uv == 1) || (nv == 1 && uv == 0) {
+                                            insts.push(Inst {
+                                                dst: Some(dst),
+                                                kind: discr_kind,
+                                                op: if discr_kind.bits > 8 {
+                                                    Op::ZExt(cmp_v)
+                                                } else {
+                                                    Op::Copy(cmp_v)
+                                                },
+                                            });
+                                        } else {
+                                            insts.push(Inst {
+                                                dst: Some(dst),
+                                                kind: discr_kind,
+                                                op: read_tag(),
+                                            });
+                                        }
                                     } else {
                                         insts.push(Inst {
                                             dst: Some(dst),
@@ -1258,12 +1376,6 @@ impl<'a, 'tcx> MirLowerer<'a, 'tcx> {
                                             op: read_tag(),
                                         });
                                     }
-                                } else {
-                                    insts.push(Inst {
-                                        dst: Some(dst),
-                                        kind: discr_kind,
-                                        op: read_tag(),
-                                    });
                                 }
                             }
                         }
@@ -1743,12 +1855,13 @@ pub fn lower_mir<'tcx>(
     instance: Instance<'tcx>,
     cgu_prefix: &str,
     const_allocs: &mut BTreeMap<AllocId, StaticItem>,
+    collected_fns: &std::collections::HashSet<String>,
 ) -> Result<FuncIr> {
     let body = tcx.instance_mir(instance.def);
     let symbol = format!("__rust_{}", tcx.symbol_name(instance).name);
     let mir_text = String::new();
 
-    let mut lowerer = MirLowerer::new(tcx, instance, body, cgu_prefix, const_allocs);
+    let mut lowerer = MirLowerer::new(tcx, instance, body, cgu_prefix, const_allocs, collected_fns);
     let mut addr_taken = std::collections::HashSet::new();
     for data in body.basic_blocks.iter() {
         for stmt in &data.statements {
@@ -1758,6 +1871,12 @@ pub fn lower_mir<'tcx>(
             {
                 addr_taken.insert(p.local);
             }
+        }
+        if let Some(term) = &data.terminator
+            && let TerminatorKind::Drop { place, .. } = &term.kind
+            && !matches!(place.projection.first(), Some(ProjectionElem::Deref))
+        {
+            addr_taken.insert(place.local);
         }
     }
 
@@ -2235,12 +2354,14 @@ pub fn lower_mir<'tcx>(
                                                     bits: sk.bits,
                                                 },
                                             });
+                                            let mut is_fat_ptr_cast = false;
                                             if size >= 4
                                                 && let Some(source) = op_ty.builtin_deref(true)
                                                 && let Some(target) = place_ty.builtin_deref(true)
                                                 && let TyKind::Dynamic(data, _) = target.kind()
                                                 && !matches!(source.kind(), TyKind::Dynamic(..))
                                             {
+                                                is_fat_ptr_cast = true;
                                                 lowerer.store_vtable(
                                                     (source, data.principal()),
                                                     (dst_addr, dst_off + 2),
@@ -2253,6 +2374,7 @@ pub fn lower_mir<'tcx>(
                                                 && let Some(len) =
                                                     len_const.try_to_target_usize(lowerer.tcx)
                                             {
+                                                is_fat_ptr_cast = true;
                                                 let lv = lowerer.fresh_vreg();
                                                 insts.push(Inst {
                                                     dst: Some(lv),
@@ -2269,6 +2391,61 @@ pub fn lower_mir<'tcx>(
                                                         bits: 16,
                                                     },
                                                 });
+                                            }
+                                            let sk_bytes = sk.bits.div_ceil(8) as u16;
+                                            if !is_fat_ptr_cast && size > sk_bytes {
+                                                let fill = if sk.signed {
+                                                    let zero = lowerer.fresh_vreg();
+                                                    insts.push(Inst {
+                                                        dst: Some(zero),
+                                                        kind: sk,
+                                                        op: Op::Const(0),
+                                                    });
+                                                    let is_neg = lowerer.fresh_vreg();
+                                                    insts.push(Inst {
+                                                        dst: Some(is_neg),
+                                                        kind: IntKind::BOOL,
+                                                        op: Op::Cmp {
+                                                            cond: CmpCond::Lt,
+                                                            signed: true,
+                                                            lhs: val,
+                                                            rhs: zero,
+                                                        },
+                                                    });
+                                                    let z8 = lowerer.fresh_vreg();
+                                                    insts.push(Inst {
+                                                        dst: Some(z8),
+                                                        kind: IntKind::U8,
+                                                        op: Op::Const(0),
+                                                    });
+                                                    let f = lowerer.fresh_vreg();
+                                                    insts.push(Inst {
+                                                        dst: Some(f),
+                                                        kind: IntKind::U8,
+                                                        op: Op::Sub(z8, is_neg),
+                                                    });
+                                                    f
+                                                } else {
+                                                    let z8 = lowerer.fresh_vreg();
+                                                    insts.push(Inst {
+                                                        dst: Some(z8),
+                                                        kind: IntKind::U8,
+                                                        op: Op::Const(0),
+                                                    });
+                                                    z8
+                                                };
+                                                for i in sk_bytes..size {
+                                                    insts.push(Inst {
+                                                        dst: None,
+                                                        kind: IntKind::U8,
+                                                        op: Op::Store {
+                                                            addr: dst_addr,
+                                                            offset: dst_off + i as i16,
+                                                            val: fill,
+                                                            bits: 8,
+                                                        },
+                                                    });
+                                                }
                                             }
                                         }
                                         LocalKind::Stack(ssize) => {
@@ -2318,6 +2495,69 @@ pub fn lower_mir<'tcx>(
                                                         size: size.min(ssize),
                                                     },
                                                 });
+                                                if size > ssize && ssize > 0 {
+                                                    let fill = if op_ty.is_signed() {
+                                                        let top = lowerer.fresh_vreg();
+                                                        insts.push(Inst {
+                                                            dst: Some(top),
+                                                            kind: IntKind::I8,
+                                                            op: Op::Load {
+                                                                addr: src_p,
+                                                                offset: (ssize - 1) as i16,
+                                                            },
+                                                        });
+                                                        let zero = lowerer.fresh_vreg();
+                                                        insts.push(Inst {
+                                                            dst: Some(zero),
+                                                            kind: IntKind::I8,
+                                                            op: Op::Const(0),
+                                                        });
+                                                        let is_neg = lowerer.fresh_vreg();
+                                                        insts.push(Inst {
+                                                            dst: Some(is_neg),
+                                                            kind: IntKind::BOOL,
+                                                            op: Op::Cmp {
+                                                                cond: CmpCond::Lt,
+                                                                signed: true,
+                                                                lhs: top,
+                                                                rhs: zero,
+                                                            },
+                                                        });
+                                                        let z8 = lowerer.fresh_vreg();
+                                                        insts.push(Inst {
+                                                            dst: Some(z8),
+                                                            kind: IntKind::U8,
+                                                            op: Op::Const(0),
+                                                        });
+                                                        let f = lowerer.fresh_vreg();
+                                                        insts.push(Inst {
+                                                            dst: Some(f),
+                                                            kind: IntKind::U8,
+                                                            op: Op::Sub(z8, is_neg),
+                                                        });
+                                                        f
+                                                    } else {
+                                                        let z8 = lowerer.fresh_vreg();
+                                                        insts.push(Inst {
+                                                            dst: Some(z8),
+                                                            kind: IntKind::U8,
+                                                            op: Op::Const(0),
+                                                        });
+                                                        z8
+                                                    };
+                                                    for i in ssize..size {
+                                                        insts.push(Inst {
+                                                            dst: None,
+                                                            kind: IntKind::U8,
+                                                            op: Op::Store {
+                                                                addr: dst_addr,
+                                                                offset: dst_off + i as i16,
+                                                                val: fill,
+                                                                bits: 8,
+                                                            },
+                                                        });
+                                                    }
+                                                }
                                             } else if let Operand::Constant(c) = op {
                                                 lowerer.lower_const_bytes(
                                                     &c.const_, dst_addr, dst_off, size, &mut insts,
@@ -2783,18 +3023,13 @@ pub fn lower_mir<'tcx>(
                             ..
                         } = &layout.variants
                     {
-                        let tag_bits = (tag.size(&tcx).bytes() * 8).clamp(8, 16) as u8;
-                        let tag_kind = if tag_bits <= 8 {
-                            IntKind::U8
-                        } else {
-                            IntKind::U16
-                        };
+                        let tag_bytes = tag.size(&tcx).bytes() as usize;
                         let tag_val_opt = match tag_encoding {
                             rustc_abi::TagEncoding::Direct => Some(
                                 place_ty
                                     .discriminant_for_variant(tcx, *variant_index)
-                                    .map(|d| d.val as u16)
-                                    .unwrap_or(variant_index.as_u32() as u16),
+                                    .map(|d| d.val)
+                                    .unwrap_or(u128::from(variant_index.as_u32())),
                             ),
                             rustc_abi::TagEncoding::Niche {
                                 untagged_variant,
@@ -2806,30 +3041,70 @@ pub fn lower_mir<'tcx>(
                                 } else {
                                     let rel =
                                         variant_index.as_u32() - niche_variants.start.as_u32();
-                                    Some(niche_start.wrapping_add(u128::from(rel)) as u16)
+                                    Some(niche_start.wrapping_add(u128::from(rel)))
                                 }
                             }
                         };
                         if let Some(tag_val) = tag_val_opt {
                             let (addr, off) = lowerer.lower_place_addr(place, &mut insts, span)?;
-                            let tv = lowerer.fresh_vreg();
-                            insts.push(Inst {
-                                dst: Some(tv),
-                                kind: tag_kind,
-                                op: Op::Const(tag_val),
-                            });
                             let tag_off =
                                 off + layout.fields.offset(tag_field.as_usize()).bytes() as i16;
-                            insts.push(Inst {
-                                dst: None,
-                                kind: tag_kind,
-                                op: Op::Store {
-                                    addr,
-                                    offset: tag_off,
-                                    val: tv,
-                                    bits: tag_bits,
-                                },
-                            });
+                            if tag_bytes <= 2 {
+                                let tag_bits = (tag_bytes * 8).clamp(8, 16) as u8;
+                                let tag_kind = if tag_bits <= 8 {
+                                    IntKind::U8
+                                } else {
+                                    IntKind::U16
+                                };
+                                let tv = lowerer.fresh_vreg();
+                                insts.push(Inst {
+                                    dst: Some(tv),
+                                    kind: tag_kind,
+                                    op: Op::Const(tag_val as u16),
+                                });
+                                insts.push(Inst {
+                                    dst: None,
+                                    kind: tag_kind,
+                                    op: Op::Store {
+                                        addr,
+                                        offset: tag_off,
+                                        val: tv,
+                                        bits: tag_bits,
+                                    },
+                                });
+                            } else {
+                                for byte_idx in (0..tag_bytes).step_by(2) {
+                                    let (kind, bits, imm) = if byte_idx + 1 < tag_bytes {
+                                        (
+                                            IntKind::U16,
+                                            16u8,
+                                            ((tag_val >> (byte_idx * 8)) & 0xffff) as u16,
+                                        )
+                                    } else {
+                                        (
+                                            IntKind::U8,
+                                            8u8,
+                                            ((tag_val >> (byte_idx * 8)) & 0xff) as u16,
+                                        )
+                                    };
+                                    let tv = lowerer.fresh_vreg();
+                                    insts.push(Inst {
+                                        dst: Some(tv),
+                                        kind,
+                                        op: Op::Const(imm),
+                                    });
+                                    insts.push(Inst {
+                                        dst: None,
+                                        kind,
+                                        op: Op::Store {
+                                            addr,
+                                            offset: tag_off + byte_idx as i16,
+                                            val: tv,
+                                            bits,
+                                        },
+                                    });
+                                }
+                            }
                         }
                     }
                 }
@@ -4185,11 +4460,26 @@ pub fn lower_mir<'tcx>(
                     }
                 }
                 if !handled_intrinsic
-                    && sym_opt.as_deref().is_some_and(|s| {
-                        s.contains("18precondition_check") || s.contains("9drop_glue")
-                    })
+                    && sym_opt
+                        .as_deref()
+                        .is_some_and(|s| s.contains("18precondition_check"))
                 {
                     handled_intrinsic = true;
+                }
+                if !handled_intrinsic
+                    && let Some(sym) = sym_opt.as_deref()
+                    && sym.contains("9drop_glue")
+                {
+                    let needs = if let TyKind::FnDef(_, substs) = callee_ty.kind() {
+                        lowerer
+                            .mono(substs.skip_binder().type_at(0))
+                            .needs_drop(tcx, TypingEnv::fully_monomorphized())
+                    } else {
+                        true
+                    };
+                    if !needs || !lowerer.collected_fns.contains(sym) {
+                        handled_intrinsic = true;
+                    }
                 }
                 if !handled_intrinsic {
                     let is_rust_call = match callee_ty.kind() {
@@ -4401,8 +4691,48 @@ pub fn lower_mir<'tcx>(
                     else_args: Vec::new(),
                 }
             }
-            TerminatorKind::Drop { target, .. }
-            | TerminatorKind::FalseEdge {
+            TerminatorKind::Drop { place, target, .. } => {
+                let place_ty = lowerer.mono(place.ty(&lowerer.body.local_decls, lowerer.tcx).ty);
+                if place_ty.needs_drop(tcx, TypingEnv::fully_monomorphized()) {
+                    let drop_inst = rustc_middle::ty::Instance::resolve_drop_glue(tcx, place_ty);
+                    let sym = format!("__rust_{}", tcx.symbol_name(drop_inst).name);
+                    if lowerer.collected_fns.contains(&sym) {
+                        let (addr, off) = lowerer.lower_place_addr(place, &mut insts, span)?;
+                        let ptr = if off == 0 {
+                            addr
+                        } else {
+                            let off_v = lowerer.fresh_vreg();
+                            insts.push(Inst {
+                                dst: Some(off_v),
+                                kind: IntKind::U16,
+                                op: Op::Const(off as u16),
+                            });
+                            let dst = lowerer.fresh_vreg();
+                            insts.push(Inst {
+                                dst: Some(dst),
+                                kind: IntKind::U16,
+                                op: Op::Add(addr, off_v),
+                            });
+                            dst
+                        };
+                        let sym_idx = lowerer.intern_sym(sym);
+                        insts.push(Inst {
+                            dst: None,
+                            kind: IntKind::U16,
+                            op: Op::Call {
+                                sym_idx,
+                                args: vec![(ptr, IntKind::U16)],
+                                has_ret: false,
+                            },
+                        });
+                    }
+                }
+                Terminator::Goto {
+                    target: lowerer.block_id(*target),
+                    args: Vec::new(),
+                }
+            }
+            TerminatorKind::FalseEdge {
                 real_target: target,
                 ..
             }
