@@ -440,16 +440,22 @@ fn emit_op(out: &mut String, op: &Sm83Op, cmp_id: &mut usize) {
 }
 
 fn emit_sm83_helpers(out: &mut String, funcs: &[AllocatedFn], cmp_id: &mut usize) {
+    let mut need_usat_add8 = false;
+    let mut need_usat_add16 = false;
     let mut need_usat_sub8 = false;
     let mut need_usat_sub16 = false;
+    let mut need_bitrev_u32 = false;
     let mut need_abort = false;
     let mut wide_helpers: Vec<String> = Vec::new();
     for f in funcs {
         for op in &f.ops {
             if let Sm83Op::Call(sym) = op {
                 match sym.as_str() {
+                    "__sm83_usat_add8" => need_usat_add8 = true,
+                    "__sm83_usat_add16" => need_usat_add16 = true,
                     "__sm83_usat_sub8" => need_usat_sub8 = true,
                     "__sm83_usat_sub16" => need_usat_sub16 = true,
+                    "__sm83_bitrev_u32" => need_bitrev_u32 = true,
                     "__sm83_abort" => need_abort = true,
                     other
                         if parse_wide_helper(other).is_some()
@@ -461,6 +467,33 @@ fn emit_sm83_helpers(out: &mut String, funcs: &[AllocatedFn], cmp_id: &mut usize
                 }
             }
         }
+    }
+    if need_usat_add8 {
+        let _ = writeln!(
+            out,
+            r#"SECTION "__sm83_usat_add8", ROM0
+__sm83_usat_add8::
+    add a, b
+    ret nc
+    ld a, $ff
+    ret"#
+        );
+    }
+    if need_usat_add16 {
+        let _ = writeln!(
+            out,
+            r#"SECTION "__sm83_usat_add16", ROM0
+__sm83_usat_add16::
+    ld a, c
+    add a, e
+    ld c, a
+    ld a, b
+    adc a, d
+    ld b, a
+    ret nc
+    ld bc, $ffff
+    ret"#
+        );
     }
     if need_usat_sub8 {
         let _ = writeln!(
@@ -486,6 +519,33 @@ __sm83_usat_sub16::
     ld b, a
     ret nc
     ld bc, $0000
+    ret"#
+        );
+    }
+    if need_bitrev_u32 {
+        let _ = writeln!(
+            out,
+            r#"SECTION "__sm83_bitrev_u32", ROM0
+__sm83_bitrev_u32::
+    push bc
+    ld h, d
+    ld l, e
+    ld c, [hl]
+    inc hl
+    ld b, [hl]
+    inc hl
+    ld e, [hl]
+    inc hl
+    ld d, [hl]
+    call __gbc_bitrev32
+    pop hl
+    ld [hl], c
+    inc hl
+    ld [hl], b
+    inc hl
+    ld [hl], e
+    inc hl
+    ld [hl], d
     ret"#
         );
     }
