@@ -214,7 +214,7 @@ fn inst_uses_defs(inst: &MInst) -> (Vec<VReg>, Vec<VReg>) {
         | MInst::StackAddr { dst, .. }
         | MInst::SymAddr { dst, .. } => (vec![], vec![*dst]),
         MInst::Mov { dst, src, .. }
-        | MInst::Neg { dst, src }
+        | MInst::Neg { dst, src, .. }
         | MInst::Not { dst, src, .. }
         | MInst::ZExt { dst, src }
         | MInst::SExt { dst, src } => (vec![*src], vec![*dst]),
@@ -314,6 +314,7 @@ impl<'a> AllocState<'a> {
                 *slot = None;
             }
         }
+        self.locs.remove(&v);
     }
 
     fn spill_reg_to_slot(&mut self, v: VReg) -> Result<u16> {
@@ -518,6 +519,7 @@ impl<'a> AllocState<'a> {
     ) -> Result<Reg8> {
         if let Some(Loc::R8(r)) = self.locs.get(&v).copied()
             && !forbid.contains(&r)
+            && self.occupant[r as usize] == Some(v)
         {
             return Ok(r);
         }
@@ -547,6 +549,8 @@ impl<'a> AllocState<'a> {
     ) -> Result<Reg16> {
         if let Some(Loc::R16(p)) = self.locs.get(&v).copied()
             && !forbid.contains(&p)
+            && self.occupant[p.hi() as usize] == Some(v)
+            && self.occupant[p.lo() as usize] == Some(v)
         {
             return Ok(p);
         }
@@ -871,14 +875,26 @@ pub fn allocate(lowered: LoweredFunc) -> Result<AllocatedFn> {
                     state.ops.push(Sm83Op::SbcAR8(Reg8::A));
                     state.ops.push(Sm83Op::LdR8R8(d.hi(), Reg8::A));
                 }
-                MInst::Neg { dst, src } => {
-                    let s = state.ensure_in_reg8(*src, &Reg8::ALL, nu, &[])?;
-                    state.move_to_a(s, *src, nu)?;
-                    state.ops.push(Sm83Op::Cpl);
-                    state.ops.push(Sm83Op::IncA);
-                    let d = state.alloc8(*dst, &[Reg8::A, Reg8::B, Reg8::C], nu, &[])?;
-                    if d != Reg8::A {
-                        state.ops.push(Sm83Op::LdR8R8(d, Reg8::A));
+                MInst::Neg { dst, src, bits } => {
+                    if *bits <= 8 {
+                        let s = state.ensure_in_reg8(*src, &Reg8::ALL, nu, &[])?;
+                        state.move_to_a(s, *src, nu)?;
+                        state.ops.push(Sm83Op::Cpl);
+                        state.ops.push(Sm83Op::IncA);
+                        let d = state.alloc8(*dst, &[Reg8::A, Reg8::B, Reg8::C], nu, &[])?;
+                        if d != Reg8::A {
+                            state.ops.push(Sm83Op::LdR8R8(d, Reg8::A));
+                        }
+                    } else {
+                        let s = state.ensure_in_reg16(*src, &Reg16::ALL, nu, &[])?;
+                        let d = state.alloc16(*dst, &[Reg16::BC, Reg16::DE], nu, &[s])?;
+                        state.vacate8(Reg8::A)?;
+                        state.ops.push(Sm83Op::XorR8(Reg8::A));
+                        state.ops.push(Sm83Op::SubR8(s.lo()));
+                        state.ops.push(Sm83Op::LdR8R8(d.lo(), Reg8::A));
+                        state.ops.push(Sm83Op::LdR8Imm(Reg8::A, 0));
+                        state.ops.push(Sm83Op::SbcAR8(s.hi()));
+                        state.ops.push(Sm83Op::LdR8R8(d.hi(), Reg8::A));
                     }
                 }
                 MInst::Not { dst, src, bits } => {

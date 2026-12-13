@@ -1771,6 +1771,7 @@ pub fn lower_mir<'tcx>(
             let sret_ptr = lowerer.fresh_vreg();
             entry_params.push((sret_ptr, IntKind::U16));
             lowerer.sret = Some((sret_ptr, size));
+            lowerer.alloc_local_stack(rustc_middle::mir::RETURN_PLACE, body.span)?;
             None
         }
     };

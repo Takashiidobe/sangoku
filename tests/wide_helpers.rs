@@ -292,3 +292,100 @@ fn wide_size_and_speed_helpers_match_host() -> Result<()> {
     }
     Ok(())
 }
+
+#[test]
+fn wide_float_helpers_match_host() -> Result<()> {
+    let dst = 0xdc00u16;
+    let lhs = 0xdc20u16;
+    let rhs = 0xdc40u16;
+
+    let check_bin = |objs: &[&str], sym: &str, a: &[u8], b: &[u8], want: &[u8]| -> Result<()> {
+        let mut inputs: Vec<(String, String)> = objs
+            .iter()
+            .enumerate()
+            .map(|(i, obj)| Ok((format!("o{i}.asm"), harness::runtime(obj)?)))
+            .collect::<Result<_>>()?;
+        inputs.push(("stop.asm".into(), "SECTION \"stop\", ROM0\ndone::\nnop\n".into()));
+        let refs: Vec<(&str, String)> = inputs.iter().map(|(n, s)| (n.as_str(), s.clone())).collect();
+        let program = harness::assemble_tiny(&refs, None)?;
+        let mut e = program.emulator(sym)?;
+        e.memory[usize::from(lhs)..][..a.len()].copy_from_slice(a);
+        e.memory[usize::from(rhs)..][..b.len()].copy_from_slice(b);
+        [e.b, e.c] = dst.to_be_bytes();
+        [e.d, e.e] = lhs.to_be_bytes();
+        e.set_sp(0xddfe);
+        e.write16(0xddfe, program.symbols["done"]);
+        e.write16(0xde00, rhs);
+        e.run_until(program.symbols["done"], 400_000)?;
+        ensure!(e.sp() == 0xde00, "{sym}: stack unbalanced");
+        let got = &e.memory[usize::from(dst)..][..want.len()];
+        ensure!(got == want, "{sym}: got {got:02x?}, want {want:02x?}");
+        Ok(())
+    };
+    let check_cmp = |objs: &[&str], sym: &str, a: &[u8], b: &[u8], want: u8| -> Result<()> {
+        let mut inputs: Vec<(String, String)> = objs
+            .iter()
+            .enumerate()
+            .map(|(i, obj)| Ok((format!("o{i}.asm"), harness::runtime(obj)?)))
+            .collect::<Result<_>>()?;
+        inputs.push(("stop.asm".into(), "SECTION \"stop\", ROM0\ndone::\nnop\n".into()));
+        let refs: Vec<(&str, String)> = inputs.iter().map(|(n, s)| (n.as_str(), s.clone())).collect();
+        let program = harness::assemble_tiny(&refs, None)?;
+        let mut e = program.emulator(sym)?;
+        e.memory[usize::from(lhs)..][..a.len()].copy_from_slice(a);
+        e.memory[usize::from(rhs)..][..b.len()].copy_from_slice(b);
+        [e.b, e.c] = lhs.to_be_bytes();
+        [e.d, e.e] = rhs.to_be_bytes();
+        e.set_sp(0xde00);
+        e.write16(0xde00, program.symbols["done"]);
+        e.run_until(program.symbols["done"], 400_000)?;
+        ensure!(e.sp() == 0xde02, "{sym}: stack unbalanced");
+        ensure!(e.a == want, "{sym}: got {}, want {want}", e.a);
+        Ok(())
+    };
+
+    // f64: 1.0 + 2.0 == 3.0
+    check_cmp(&["wide_eq_f64", "softfloat64"], "__sm83_eq_f64", &3.0f64.to_le_bytes(), &3.0f64.to_le_bytes(), 1)?;
+    check_bin(&["wide_add_f64", "softfloat64"], "__sm83_add_f64", &1.0f64.to_le_bytes(), &2.0f64.to_le_bytes(), &3.0f64.to_le_bytes())?;
+
+    // f128: 1.0=0x3fff0000..., 2.0=0x40000000..., 3.0=0x40008000...
+    let mut f128_1 = [0u8; 16];
+    f128_1[14..16].copy_from_slice(&0x3fffu16.to_le_bytes());
+    let mut f128_2 = [0u8; 16];
+    f128_2[14..16].copy_from_slice(&0x4000u16.to_le_bytes());
+    let mut f128_3 = [0u8; 16];
+    f128_3[13] = 0x80;
+    f128_3[14..16].copy_from_slice(&0x4000u16.to_le_bytes());
+    check_bin(&["wide_add_f128", "softfloat128"], "__sm83_add_f128", &f128_1, &f128_2, &f128_3)?;
+    check_cmp(&["wide_eq_f128", "softfloat128"], "__sm83_eq_f128", &f128_3, &f128_3, 1)?;
+
+    // i32/u32 mul_ovf: i32::MAX * 2 == (-2, true), u32::MAX * 2 == (u32::MAX - 1, true)
+    let mut check_ovf = |objs: &[&str], sym: &str, a: u32, b: u32, want_val: u32, want_ovf: u8| -> Result<()> {
+        let mut inputs: Vec<(String, String)> = objs
+            .iter()
+            .enumerate()
+            .map(|(i, obj)| Ok((format!("o{i}.asm"), harness::runtime(obj)?)))
+            .collect::<Result<_>>()?;
+        inputs.push(("stop.asm".into(), "SECTION \"stop\", ROM0\ndone::\nnop\n".into()));
+        let refs: Vec<(&str, String)> = inputs.iter().map(|(n, s)| (n.as_str(), s.clone())).collect();
+        let program = harness::assemble_tiny(&refs, None)?;
+        let mut e = program.emulator(sym)?;
+        e.memory[usize::from(lhs)..][..4].copy_from_slice(&a.to_le_bytes());
+        e.memory[usize::from(rhs)..][..4].copy_from_slice(&b.to_le_bytes());
+        [e.b, e.c] = dst.to_be_bytes();
+        [e.d, e.e] = lhs.to_be_bytes();
+        e.set_sp(0xddfe);
+        e.write16(0xddfe, program.symbols["done"]);
+        e.write16(0xde00, rhs);
+        e.run_until(program.symbols["done"], 400_000)?;
+        ensure!(e.sp() == 0xde00, "{sym}: stack unbalanced");
+        let got_val = u32::from_le_bytes(e.memory[usize::from(dst)..][..4].try_into().unwrap());
+        let got_ovf = e.memory[usize::from(dst) + 4];
+        ensure!((got_val, got_ovf) == (want_val, want_ovf), "{sym}: got ({got_val:#x}, {got_ovf}), want ({want_val:#x}, {want_ovf})");
+        Ok(())
+    };
+    check_ovf(&["wide_mul_ovf_i32", "wide64", "wide_core"], "__sm83_mul_ovf_i32", i32::MAX as u32, 2, (-2i32) as u32, 1)?;
+    check_ovf(&["wide_mul_ovf_u32", "wide64", "wide_core"], "__sm83_mul_ovf_u32", u32::MAX, 2, u32::MAX.wrapping_mul(2), 1)?;
+
+    Ok(())
+}

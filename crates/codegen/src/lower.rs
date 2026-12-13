@@ -23,6 +23,7 @@ pub enum MInst {
     Neg {
         dst: VReg,
         src: VReg,
+        bits: u8,
     },
     Not {
         dst: VReg,
@@ -210,7 +211,11 @@ pub fn lower_func(func: &FuncIr) -> Result<LoweredFunc> {
                 Op::Neg(src) => {
                     if let Some(dst) = inst.dst {
                         vreg_bits.entry(*src).or_insert(bits);
-                        insts.push(MInst::Neg { dst, src: *src });
+                        insts.push(MInst::Neg {
+                            dst,
+                            src: *src,
+                            bits,
+                        });
                     }
                 }
                 Op::Not(src) => {

@@ -392,32 +392,41 @@ fn emit_op(out: &mut String, op: &Sm83Op, cmp_id: &mut usize) {
             let _ = writeln!(out, ".sh16_done_{id}:");
         }
         Sm83Op::MemCopyLoop { dst, src, size } => {
-            let _ = writeln!(out, "    ; memcpy {size} bytes");
-            for i in 0..*size {
-                let _ = writeln!(out, "    ld l, {}", src.lo().name());
+            if *size == 1 {
+                let _ = writeln!(out, "    ld a, [{}]", src.name());
+                let _ = writeln!(out, "    ld [{}], a", dst.name());
+            } else if *size >= 2 {
+                let id = *cmp_id;
+                *cmp_id += 1;
+                let _ = writeln!(out, "    push bc");
+                let _ = writeln!(out, "    push de");
                 let _ = writeln!(out, "    ld h, {}", src.hi().name());
-                if i > 0 {
-                    let _ = writeln!(out, "    ld a, l");
-                    let _ = writeln!(out, "    add a, ${:02X}", i & 0xff);
-                    let _ = writeln!(out, "    ld l, a");
-                    let _ = writeln!(out, "    ld a, h");
-                    let _ = writeln!(out, "    adc a, ${:02X}", (i >> 8) & 0xff);
-                    let _ = writeln!(out, "    ld h, a");
+                let _ = writeln!(out, "    ld l, {}", src.lo().name());
+                if *dst != Reg16::DE {
+                    let _ = writeln!(out, "    ld d, {}", dst.hi().name());
+                    let _ = writeln!(out, "    ld e, {}", dst.lo().name());
                 }
-                let _ = writeln!(out, "    ld a, [hl]");
-                let _ = writeln!(out, "    push af");
-                let _ = writeln!(out, "    ld l, {}", dst.lo().name());
-                let _ = writeln!(out, "    ld h, {}", dst.hi().name());
-                if i > 0 {
-                    let _ = writeln!(out, "    ld a, l");
-                    let _ = writeln!(out, "    add a, ${:02X}", i & 0xff);
-                    let _ = writeln!(out, "    ld l, a");
-                    let _ = writeln!(out, "    ld a, h");
-                    let _ = writeln!(out, "    adc a, ${:02X}", (i >> 8) & 0xff);
-                    let _ = writeln!(out, "    ld h, a");
+                if *size <= 255 {
+                    let _ = writeln!(out, "    ld b, ${:02X}", *size);
+                    let _ = writeln!(out, ".mc_loop_{id}:");
+                    let _ = writeln!(out, "    ld a, [hli]");
+                    let _ = writeln!(out, "    ld [de], a");
+                    let _ = writeln!(out, "    inc de");
+                    let _ = writeln!(out, "    dec b");
+                    let _ = writeln!(out, "    jr nz, .mc_loop_{id}");
+                } else {
+                    let _ = writeln!(out, "    ld bc, ${:04X}", *size);
+                    let _ = writeln!(out, ".mc_loop_{id}:");
+                    let _ = writeln!(out, "    ld a, [hli]");
+                    let _ = writeln!(out, "    ld [de], a");
+                    let _ = writeln!(out, "    inc de");
+                    let _ = writeln!(out, "    dec bc");
+                    let _ = writeln!(out, "    ld a, b");
+                    let _ = writeln!(out, "    or a, c");
+                    let _ = writeln!(out, "    jr nz, .mc_loop_{id}");
                 }
-                let _ = writeln!(out, "    pop af");
-                let _ = writeln!(out, "    ld [hl], a");
+                let _ = writeln!(out, "    pop de");
+                let _ = writeln!(out, "    pop bc");
             }
         }
         Sm83Op::Call(sym) => {
